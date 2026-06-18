@@ -1,0 +1,4924 @@
+// ExamContextExtractorPanel.jsx
+// 고도화 버전: 알PDF OCR 텍스트 레이어 우선 + 부족 페이지 서버 Vision API 보완 기출문맥 추출기
+// 기능:
+// - 엑셀 단어장 업로드
+// - 문제 소스 선택: 기출문제 PDF / MVP 단어장 PDF
+// - DAY/범위 기준 단어 검색
+// - 문맥 후보 추출
+// - 빈칸화 / 보기 생성 / 후보 검수 / 문제 미리보기 자동 보정
+// - 원문 PDF 페이지 전체 미리보기
+// - 문제지 PDF / 정답지 PDF 생성
+// - 엑셀 D~L열 저장
+//
+// 설치 필요:
+// npm install pdfjs-dist jspdf html2canvas
+//
+// 서버 API 필요:
+// - POST /api/extract-context-vision
+// - 서버에서 OpenAI Vision / Google Vision / Mathpix 등 외부 Vision API를 호출하고 JSON 후보를 반환해야 합니다.
+//
+// MVP PDF 참고:
+// - 이미지형 PDF는 브라우저 OCR만으로 안정적인 자동 추출이 어렵습니다.
+// - 알PDF OCR 텍스트 레이어를 1차로 사용하고, 부족한 페이지/누락 단어만 서버 Vision API로 보완 분석합니다.
+// - React에는 API 키를 넣지 않고, 서버 API가 Vision API 키를 안전하게 보관해야 합니다.
+//
+// Vite 기준 사용 예:
+// import ExamContextExtractorPanel from "./ExamContextExtractorPanel";
+// <ExamContextExtractorPanel />
+
+import React, { useEffect, useMemo, useState } from "react";
+import {
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Download,
+  FileSpreadsheet,
+  FileText,
+  Filter,
+  HelpCircle,
+  Loader2,
+  Pencil,
+  Play,
+  Printer,
+  RefreshCw,
+  Search,
+  Settings,
+  Trash2,
+  Upload,
+  X,
+} from "lucide-react";
+import * as XLSX from "xlsx";
+import jsPDF from "jspdf";
+import html2canvas from "html2canvas";
+import * as pdfjsLib from "pdfjs-dist";
+import pdfWorker from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+
+pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorker;
+
+const DAY_SIZE = 50;
+
+const SAMPLE_FALLBACK_WORDS = [
+  { no: 1, en: "abhor", ko: "몹시 싫어하다, 혐오하다" },
+  { no: 2, en: "illicit", ko: "불법의, 부정한" },
+  { no: 3, en: "plausible", ko: "그럴듯한, 타당한 것 같은" },
+  { no: 4, en: "differ", ko: "다르다, 의견이 다르다" },
+  { no: 5, en: "request", ko: "요청하다, 요구하다" },
+  { no: 6, en: "shallow", ko: "얕은, 피상적인" },
+  { no: 7, en: "pact", ko: "협정, 조약" },
+  { no: 8, en: "adequate", ko: "충분한, 적절한" },
+  { no: 9, en: "zeal", ko: "열의, 열정" },
+  { no: 10, en: "tacit", ko: "암묵적인" },
+];
+
+const SOURCE_MODES = [
+  {
+    id: "exam",
+    title: "기출문제 PDF",
+    badge: "기출 버전",
+    desc: "업로드한 기출문제 PDF에서 실제 단어 문맥을 찾아 빈칸 문제로 만듭니다.",
+  },
+  {
+    id: "mvp",
+    title: "MVP 단어장 PDF",
+    badge: "MVP 버전",
+    desc: "MVP 단어장 PDF의 예문/해석 구조를 기반으로 문제를 만들 준비 모드입니다.",
+  },
+];
+
+const STEPS = [
+  { id: "upload", label: "단어장 업로드", icon: Upload },
+  { id: "day", label: "DAY 선택", icon: FileSpreadsheet },
+  { id: "extract", label: "기출문맥 추출", icon: Search },
+  { id: "review", label: "추출 결과 검토", icon: FileText },
+  { id: "generate", label: "문제 생성", icon: Pencil },
+  { id: "export", label: "내보내기", icon: Download },
+];
+
+const DEFAULT_EXPORT_SETTINGS = {
+  title: "기출문맥 빈칸 문제",
+  subTitle: "다음 글의 빈칸에 들어갈 말로 가장 적절한 것을 고르시오.",
+  answerTitle: "기출문맥 빈칸 문제 정답지",
+  testSourceLabel: "",
+  questionCountMode: "10",
+  questionCount: 10,
+  showDate: true,
+  showDay: true,
+  showQuestionCount: true,
+  showQuestionSourceLabel: true,
+  showAnswerSource: false,
+  showAnswerPageNo: false,
+  showMeaning: true,
+  showTranslation: true,
+  showMemo: false,
+  layoutMode: "one",
+  questionFontSize: 8.2,
+  questionLineHeight: 1.2,
+  questionItemGap: 5,
+  answerFontSize: 9.5,
+  answerLineHeight: 1.35,
+  answerItemGap: 7,
+  contextMaxLength: 190,
+  autoFit: true,
+};
+
+const EXTRACTION_MODES = [
+  {
+    id: "vision-first-ocr-assist",
+    title: "Vision API 우선 + OCR 보조",
+    desc: "PDF 페이지 이미지를 Vision API로 먼저 분석하고, 누락/실패 시 OCR 텍스트 레이어를 보조로 사용합니다.",
+  },
+  {
+    id: "vision-only",
+    title: "Vision API만 사용",
+    desc: "OCR 텍스트 후보를 사용하지 않고 Vision API 결과만 사용합니다.",
+  },
+  {
+    id: "ocr-only",
+    title: "OCR 텍스트만 사용",
+    desc: "서버 Vision API를 호출하지 않고 PDF 텍스트 레이어만 사용합니다.",
+  },
+];
+
+const DEFAULT_EXTRACTION_MODE = "vision-first-ocr-assist";
+const VISION_CONTEXT_API_ENDPOINT = "/api/extract-context-vision";
+const VISION_FALLBACK_RENDER_SCALE = 2;
+const VISION_FALLBACK_MAX_PAGES = 24;
+const VISION_PAGE_NEIGHBOR_SPAN = 1;
+
+function cx(...items) {
+  return items.filter(Boolean).join(" ");
+}
+
+function escapeRegex(value) {
+  return String(value || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function normalizeEnglishWord(value) {
+  return String(value || "").toLowerCase().replace(/[^a-z]/g, "");
+}
+
+function getWordForms(targetWord) {
+  const base = normalizeEnglishWord(targetWord);
+  if (!base) return [];
+
+  const forms = new Set([base]);
+
+  forms.add(`${base}s`);
+
+  if (/(s|x|z|ch|sh|o)$/.test(base)) {
+    forms.add(`${base}es`);
+  }
+
+  if (base.endsWith("y") && base.length > 2 && !/[aeiou]y$/.test(base)) {
+    forms.add(`${base.slice(0, -1)}ies`);
+    forms.add(`${base.slice(0, -1)}ied`);
+  }
+
+  if (base.endsWith("e") && base.length > 2) {
+    forms.add(`${base}d`);
+    forms.add(`${base.slice(0, -1)}ing`);
+  } else {
+    forms.add(`${base}ed`);
+    forms.add(`${base}ing`);
+
+    const last = base.at(-1);
+    const prev = base.at(-2);
+    const prev2 = base.at(-3);
+
+    if (
+      base.length >= 3 &&
+      /[bcdfghjklmnpqrstvz]/.test(last) &&
+      /[aeiou]/.test(prev) &&
+      /[bcdfghjklmnpqrstvwxyz]/.test(prev2) &&
+      !/[wxy]/.test(last)
+    ) {
+      forms.add(`${base}${last}ed`);
+      forms.add(`${base}${last}ing`);
+    }
+  }
+
+  return [...forms].filter(Boolean).sort((a, b) => b.length - a.length);
+}
+
+function getTargetWordFormRegex(targetWord, flags = "i") {
+  const forms = getWordForms(targetWord);
+  if (!forms.length) return null;
+
+  return new RegExp(`\\b(?:${forms.map(escapeRegex).join("|")})\\b`, flags);
+}
+
+function isTargetWordFormInSentence(sentence, targetWord) {
+  const regex = getTargetWordFormRegex(targetWord, "i");
+  return Boolean(regex && regex.test(String(sentence || "")));
+}
+
+function blankTargetWordWithForms(text, targetWord) {
+  const regex = getTargetWordFormRegex(targetWord, "gi");
+  if (!regex) return String(text || "");
+  return String(text || "").replace(regex, "______");
+}
+
+function shuffle(items) {
+  return [...items].sort(() => Math.random() - 0.5);
+}
+
+function toCircleNumber(value) {
+  const circles = ["", "①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩"];
+  return circles[value] || String(value);
+}
+
+function makeId(prefix = "id") {
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value));
+}
+
+function pickCell(row, names, fallbackIndex) {
+  for (const name of names) {
+    if (row[name] !== undefined && row[name] !== null && row[name] !== "") return row[name];
+  }
+
+  return row[fallbackIndex];
+}
+
+function normalizeExcelHeader(value) {
+  return String(value || "")
+    .replace(/\s+/g, "")
+    .replace(/[()[\]{}]/g, "")
+    .toLowerCase();
+}
+
+function getExcelHeaderInfo(rows) {
+  const safeRows = Array.isArray(rows) ? rows : [];
+  const headerRowIndex = safeRows.findIndex((row) => {
+    const joined = (Array.isArray(row) ? row : []).map((cell) => String(cell || "").trim()).join(" ");
+    return /단어/.test(joined) && /(뜻|의미|한국어)/.test(joined);
+  });
+
+  const headerRow = headerRowIndex >= 0 ? safeRows[headerRowIndex] : [];
+  const headerMap = new Map();
+
+  (Array.isArray(headerRow) ? headerRow : []).forEach((cell, index) => {
+    const key = normalizeExcelHeader(cell);
+    if (key) headerMap.set(key, index);
+  });
+
+  return {
+    headerRowIndex,
+    headerMap,
+  };
+}
+
+function getExcelCell(row, headerMap, headerNames, fallbackIndex) {
+  for (const name of headerNames) {
+    const key = normalizeExcelHeader(name);
+    if (headerMap.has(key)) {
+      const value = row[headerMap.get(key)];
+      if (value !== undefined && value !== null && value !== "") return value;
+    }
+  }
+
+  if (Number.isInteger(fallbackIndex)) {
+    return row[fallbackIndex];
+  }
+
+  return "";
+}
+
+function parseDayNoFromExcelValue(dayValue, noValue) {
+  const dayText = String(dayValue || "").trim();
+  const dayMatch = dayText.match(/day\s*0*(\d+)/i) || dayText.match(/^0*(\d+)$/);
+
+  if (dayMatch) return Number(dayMatch[1]) || 1;
+
+  const no = Number(String(noValue || "").replace(/[^\d]/g, "")) || 1;
+  return Math.floor((no - 1) / DAY_SIZE) + 1;
+}
+
+function hasStoredExcelProblemData(item) {
+  return Boolean(
+    cleanPdfText(item?.storedExample || "") ||
+    cleanPdfText(item?.storedBlankQuestion || "") ||
+    cleanPdfText(item?.storedTranslation || "")
+  );
+}
+
+function parseVocabularyRows(rows) {
+  const safeRows = Array.isArray(rows) ? rows : [];
+  const { headerRowIndex, headerMap } = getExcelHeaderInfo(safeRows);
+
+  return safeRows
+    .map((row, index) => {
+      if (!Array.isArray(row)) return null;
+      if (index === headerRowIndex) return null;
+
+      const hasDayColumn =
+        headerMap.has(normalizeExcelHeader("DAY")) ||
+        /^day\s*\d+/i.test(String(row[1] || "").trim());
+
+      const no = getExcelCell(row, headerMap, ["번호", "No", "NO", "no"], 0) ?? index + 1;
+      const dayValue = getExcelCell(row, headerMap, ["DAY", "Day", "day"], hasDayColumn ? 1 : null);
+      const en = getExcelCell(row, headerMap, ["단어", "영어", "영단어", "word", "Word", "en"], hasDayColumn ? 2 : 1);
+      const ko = getExcelCell(row, headerMap, ["뜻", "한국어", "의미", "meaning", "Meaning", "ko"], hasDayColumn ? 3 : 2);
+
+      if (!en || !ko || String(en).trim() === "단어") return null;
+
+      const safeNo = Number(String(no).replace(/[^\d]/g, "")) || index + 1;
+      const dayNo = parseDayNoFromExcelValue(dayValue, safeNo);
+
+      const storedExample = getExcelCell(
+        row,
+        headerMap,
+        ["예문", "추출 예문 / 기출 문맥", "추출예문", "기출문맥", "context", "example"],
+        hasDayColumn ? 4 : 3
+      );
+
+      const storedTranslation = getExcelCell(
+        row,
+        headerMap,
+        ["해석", "예문 해석", "translation", "explanation"],
+        hasDayColumn ? 5 : 4
+      );
+
+      const storedPdfPage = getExcelCell(
+        row,
+        headerMap,
+        ["PDF 페이지", "PDF페이지", "페이지", "page", "pageNo"],
+        hasDayColumn ? 6 : 6
+      );
+
+      const storedBlankQuestion = getExcelCell(
+        row,
+        headerMap,
+        ["빈칸 문제", "빈칸문제", "blankQuestion", "question"],
+        hasDayColumn ? 7 : 7
+      );
+
+      const storedAnswer = getExcelCell(
+        row,
+        headerMap,
+        ["정답", "answer"],
+        hasDayColumn ? 8 : 9
+      );
+
+      const sourceExamName = getExcelCell(
+        row,
+        headerMap,
+        ["출제 학교", "출제학교", "출제 학교/시험명", "시험명", "sourceExamName"],
+        hasDayColumn ? 9 : 12
+      );
+
+      const item = {
+        no: safeNo,
+        rowIndex: index,
+        rowNumber: index + 1,
+        dayNo,
+        en: String(en).trim(),
+        ko: String(ko).trim(),
+        storedExample: cleanPdfText(storedExample || ""),
+        storedTranslation: cleanPdfText(storedTranslation || ""),
+        storedPdfPage: storedPdfPage || "",
+        storedBlankQuestion: cleanPdfText(storedBlankQuestion || ""),
+        storedAnswer: cleanPdfText(storedAnswer || ""),
+        sourceExamName: cleanPdfText(sourceExamName || ""),
+      };
+
+      return {
+        ...item,
+        hasStoredProblem: hasStoredExcelProblemData(item),
+      };
+    })
+    .filter(Boolean);
+}
+
+function splitIntoDayOptions(words) {
+  const count = Math.max(1, Math.ceil((words?.length || 0) / DAY_SIZE));
+  return Array.from({ length: count }, (_, idx) => {
+    const dayNo = idx + 1;
+    const startNo = idx * DAY_SIZE + 1;
+    const endNo = Math.min((idx + 1) * DAY_SIZE, words.length || (idx + 1) * DAY_SIZE);
+
+    return {
+      dayNo,
+      label: `DAY ${dayNo}`,
+      startNo,
+      endNo,
+    };
+  });
+}
+
+function cleanPdfText(text) {
+  return String(text || "")
+    .replace(/\u0000/g, " ")
+    .replace(/\s+/g, " ")
+    .replace(/([a-z])-\s+([a-z])/gi, "$1$2")
+    .replace(/\s+([,.;:!?])/g, "$1")
+    .replace(/([(\[{])\s+/g, "$1")
+    .replace(/\s+([)\]}])/g, "$1")
+    .trim();
+}
+
+function splitSentences(text) {
+  const cleaned = cleanPdfText(text);
+  const matches = cleaned.match(/[^.!?]+[.!?]+|[^.!?]+$/g) || [];
+  return matches
+    .map((item) => item.trim())
+    .filter((item) => item.length >= 12);
+}
+
+function countEnglishLetters(text) {
+  return (String(text || "").match(/[A-Za-z]/g) || []).length;
+}
+
+function countKoreanLetters(text) {
+  return (String(text || "").match(/[가-힣]/g) || []).length;
+}
+
+function getWeirdCharacterCount(text) {
+  return (String(text || "").match(/[^\x00-\x7F가-힣\s.,;:'"!?()[\]{}\-—–/]/g) || []).length;
+}
+
+function getContextQuality(contextText, targetWord) {
+  const text = cleanPdfText(contextText);
+  const letters = countEnglishLetters(text);
+  const korean = countKoreanLetters(text);
+  const weird = getWeirdCharacterCount(text);
+  const length = text.length;
+  const sentenceCount = splitSentences(text).length;
+  const hasTarget = isTargetWordFormInSentence(text, targetWord);
+
+  let score = 0;
+
+  if (hasTarget) score += 40;
+  if (sentenceCount >= 1) score += 8;
+  if (sentenceCount >= 2) score += 20;
+  if (sentenceCount >= 3) score += 10;
+  if (length >= 55) score += 8;
+  if (length >= 90) score += 10;
+  if (length >= 120) score += 8;
+  if (letters >= 35) score += 6;
+  if (letters >= 65) score += 10;
+  if (weird === 0) score += 10;
+  if (weird >= 3) score -= 15;
+  if (weird >= 8) score -= 35;
+  if (korean > 0) score -= 35;
+  if (length < 28) score -= 20;
+  if (!hasTarget) score -= 100;
+
+  const confidence =
+    score >= 92 && hasTarget && weird === 0 && length >= 55
+      ? "최상"
+      : score >= 78
+        ? "상"
+        : score >= 58
+          ? "중"
+          : "주의";
+
+  return {
+    score,
+    confidence,
+    sentenceCount,
+    length,
+    weird,
+    hasTarget,
+  };
+}
+
+function getMinScoreByConfidence(minConfidence) {
+  if (minConfidence === "최상") return 92;
+  if (minConfidence === "상") return 78;
+  if (minConfidence === "중") return 58;
+  return 0;
+}
+
+function getConfidenceBadgeClass(confidence) {
+  if (confidence === "최상") return "bg-emerald-50 text-emerald-700";
+  if (confidence === "상") return "bg-green-50 text-green-700";
+  if (confidence === "중") return "bg-blue-50 text-blue-700";
+  return "bg-amber-50 text-amber-700";
+}
+function blankTargetWord(text, targetWord) {
+  return blankTargetWordWithForms(text, targetWord);
+}
+
+function findTargetSentence(contextSentences, targetWord) {
+  return contextSentences.find((sentence) => isTargetWordFormInSentence(sentence, targetWord)) || contextSentences[0] || "";
+}
+
+function getTextMatchBoxes(page, targetWord) {
+  const targetKey = normalizeEnglishWord(targetWord);
+  if (!page || !targetKey) return [];
+
+  const viewportWidth = Number(page.viewportWidth || page.width) || 0;
+  const viewportHeight = Number(page.viewportHeight || page.height) || 0;
+  const ocrScale = Number(page.ocrScale || page.renderScale || 1) || 1;
+
+  const ocrBoxes = Array.isArray(page.ocrWords)
+    ? page.ocrWords
+        .filter((item) => {
+          const key = normalizeEnglishWord(item.text || item.str);
+          return key === targetKey || key.includes(targetKey);
+        })
+        .map((item) => {
+          const x0 = Number(item.x0) || 0;
+          const y0 = Number(item.y0) || 0;
+          const x1 = Number(item.x1) || x0 + 10;
+          const y1 = Number(item.y1) || y0 + 10;
+          const baseX0 = x0 / ocrScale;
+          const baseY0 = y0 / ocrScale;
+          const baseX1 = x1 / ocrScale;
+          const baseY1 = y1 / ocrScale;
+
+          return {
+            x: baseX0,
+            y: Math.max(0, viewportHeight - baseY1),
+            width: Math.max(10, baseX1 - baseX0),
+            height: Math.max(10, baseY1 - baseY0),
+            viewportWidth,
+            viewportHeight,
+            text: item.text || item.str || "",
+            source: "ocr",
+          };
+        })
+    : [];
+
+  if (ocrBoxes.length) return ocrBoxes;
+  if (!Array.isArray(page.textItems)) return [];
+
+  return page.textItems
+    .filter((item) => {
+      const key = normalizeEnglishWord(item.str);
+      return key === targetKey || key.includes(targetKey);
+    })
+    .map((item) => ({
+      x: Number(item.x) || 0,
+      y: Number(item.y) || 0,
+      width: Math.max(8, Number(item.width) || String(item.str || "").length * 6),
+      height: Math.max(8, Number(item.height) || 10),
+      viewportWidth,
+      viewportHeight,
+      text: item.str || "",
+      source: "pdf-text",
+    }));
+}
+
+function getCommonPrefixLength(a, b) {
+  const first = normalizeEnglishWord(a);
+  const second = normalizeEnglishWord(b);
+  let count = 0;
+
+  while (count < first.length && count < second.length && first[count] === second[count]) {
+    count += 1;
+  }
+
+  return count;
+}
+
+function getLetterOverlapScore(a, b) {
+  const first = normalizeEnglishWord(a);
+  const second = normalizeEnglishWord(b);
+  if (!first || !second) return 0;
+
+  const counts = {};
+  for (const ch of first) counts[ch] = (counts[ch] || 0) + 1;
+
+  let score = 0;
+  for (const ch of second) {
+    if (counts[ch] > 0) {
+      score += 1;
+      counts[ch] -= 1;
+    }
+  }
+
+  return score;
+}
+
+function getLongestCommonSubstringLength(a, b) {
+  const first = normalizeEnglishWord(a);
+  const second = normalizeEnglishWord(b);
+  let best = 0;
+
+  for (let i = 0; i < first.length; i += 1) {
+    for (let j = 0; j < second.length; j += 1) {
+      let size = 0;
+
+      while (first[i + size] && second[j + size] && first[i + size] === second[j + size]) {
+        size += 1;
+      }
+
+      best = Math.max(best, size);
+    }
+  }
+
+  return best;
+}
+
+function getSpellingSimilarityScore(targetWord, candidateWord, difficulty = "hard") {
+  const target = normalizeEnglishWord(targetWord);
+  const candidate = normalizeEnglishWord(candidateWord);
+  if (!target || !candidate || target === candidate) return -Infinity;
+
+  const prefix = getCommonPrefixLength(target, candidate);
+  const lengthDiff = Math.abs(target.length - candidate.length);
+  const overlap = getLetterOverlapScore(target, candidate);
+  const longestRun = getLongestCommonSubstringLength(target, candidate);
+
+  let score = 0;
+
+  if (prefix >= 4) score += difficulty === "extreme" ? 250 + prefix * 48 : 190 + prefix * 38;
+  else if (prefix >= 3) score += difficulty === "extreme" ? 185 + prefix * 32 : 160 + prefix * 35;
+  else if (prefix === 2) score += difficulty === "extreme" ? 70 : 95;
+  else if (prefix === 1) score += difficulty === "extreme" ? 8 : 35;
+
+  score += Math.max(0, 45 - lengthDiff * (difficulty === "extreme" ? 10 : 7));
+  score += overlap * (difficulty === "extreme" ? 4 : 5);
+
+  if (longestRun >= 4) score += difficulty === "extreme" ? 90 : 45;
+  else if (longestRun >= 3) score += difficulty === "extreme" ? 55 : 25;
+
+  if (target.includes(candidate) || candidate.includes(target)) score += difficulty === "extreme" ? 20 : 35;
+  if (target[0] === candidate[0]) score += difficulty === "extreme" ? 6 : 18;
+  if (target.at(-1) === candidate.at(-1)) score += 8;
+
+  return score;
+}
+
+function getUniqueWordCandidates(words, answerWord) {
+  const answerKey = normalizeEnglishWord(answerWord);
+  const seen = new Set();
+
+  return (Array.isArray(words) ? words : [])
+    .filter((item) => item?.en)
+    .filter((item) => {
+      const key = normalizeEnglishWord(item.en);
+      if (!key || key === answerKey || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+}
+
+function pickWrongOptions(answerWord, dayWords, allWords, difficulty = "normal", count = 3) {
+  const selectedDayWords = Array.isArray(dayWords) && dayWords.length ? dayWords : [];
+  const fullWords = Array.isArray(allWords) && allWords.length ? allWords : selectedDayWords;
+  const source = difficulty === "easy" ? selectedDayWords : fullWords;
+  const candidates = getUniqueWordCandidates(source, answerWord.en);
+  const used = new Set([normalizeEnglishWord(answerWord.en)]);
+  const selected = [];
+
+  if (difficulty === "hard" || difficulty === "extreme") {
+    const scored = candidates
+      .map((item) => ({
+        item,
+        score: getSpellingSimilarityScore(answerWord.en, item.en, difficulty),
+      }))
+      .filter(({ score }) => score > (difficulty === "extreme" ? 55 : 0))
+      .sort((a, b) => b.score - a.score)
+      .map(({ item }) => item);
+
+    scored.forEach((item) => {
+      const key = normalizeEnglishWord(item.en);
+
+      if (selected.length < count && !used.has(key)) {
+        selected.push(item);
+        used.add(key);
+      }
+    });
+  }
+
+  shuffle(candidates).forEach((item) => {
+    const key = normalizeEnglishWord(item.en);
+
+    if (selected.length < count && !used.has(key)) {
+      selected.push(item);
+      used.add(key);
+    }
+  });
+
+  shuffle(SAMPLE_FALLBACK_WORDS).forEach((item) => {
+    const key = normalizeEnglishWord(item.en);
+
+    if (selected.length < count && !used.has(key) && key !== normalizeEnglishWord(answerWord.en)) {
+      selected.push(item);
+      used.add(key);
+    }
+  });
+
+  return selected.slice(0, count);
+}
+
+function buildOptions(answerWord, dayWords, allWords, difficulty = "normal") {
+  const wrongOptions = pickWrongOptions(answerWord, dayWords, allWords, difficulty, 3);
+  const options = shuffle([answerWord, ...wrongOptions].slice(0, 4));
+  const answerIndex = options.findIndex((item) => normalizeEnglishWord(item.en) === normalizeEnglishWord(answerWord.en));
+
+  return {
+    options,
+    answerIndex: answerIndex >= 0 ? answerIndex : 0,
+  };
+}
+
+async function readExcelVocabulary(file) {
+  const buffer = await file.arrayBuffer();
+  const workbook = XLSX.read(buffer, { type: "array", cellStyles: true });
+  const firstSheetName = workbook.SheetNames[0];
+
+  if (!firstSheetName) {
+    throw new Error("엑셀 시트를 찾을 수 없습니다.");
+  }
+
+  const sheet = workbook.Sheets[firstSheetName];
+
+  // header: 1로 읽어야 A/B/C열 기준과 기존 행 순서를 안정적으로 유지할 수 있습니다.
+  const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "" });
+  const parsed = parseVocabularyRows(rows);
+
+  if (!parsed.length) {
+    throw new Error("단어장 데이터를 찾을 수 없습니다. A열 번호, B열 단어, C열 뜻 구조인지 확인해주세요.");
+  }
+
+  return {
+    words: parsed,
+    workbook,
+    sheetName: firstSheetName,
+    rows,
+  };
+}
+
+function cloneWorkbook(workbook) {
+  const arrayBuffer = XLSX.write(workbook, { bookType: "xlsx", type: "array" });
+  return XLSX.read(arrayBuffer, { type: "array", cellStyles: true });
+}
+
+function getSafeFileBaseName(fileName, fallback = "MVP1") {
+  return String(fileName || fallback)
+    .replace(/\.[^.]+$/g, "")
+    .replace(/[\\/:*?"<>|]/g, "_")
+    .trim() || fallback;
+}
+
+function getTodayFileString() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+}
+
+function getTodayKoreanString() {
+  return new Date().toLocaleDateString("ko-KR", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+}
+
+function getExcelRowIndexForCandidate(candidate, words) {
+  const matched = (words || []).find((word) => Number(word.no) === Number(candidate.no));
+
+  if (Number.isInteger(matched?.rowIndex)) return matched.rowIndex;
+
+  return Math.max(1, Number(candidate.no) || 1);
+}
+
+async function renderPdfPageToImageData(page, scale = 2) {
+  const baseViewport = page.getViewport({ scale: 1 });
+  const viewport = page.getViewport({ scale });
+  const canvas = document.createElement("canvas");
+  const context = canvas.getContext("2d");
+
+  canvas.width = viewport.width;
+  canvas.height = viewport.height;
+
+  await page.render({
+    canvasContext: context,
+    viewport,
+  }).promise;
+
+  return {
+    imageDataUrl: canvas.toDataURL("image/png"),
+    width: canvas.width,
+    height: canvas.height,
+    viewportWidth: baseViewport.width,
+    viewportHeight: baseViewport.height,
+    renderScale: scale,
+  };
+}
+
+function getOcrRawLines(text) {
+  return String(text || "")
+    .split(/\r?\n+/)
+    .map((line) => cleanPdfText(line))
+    .filter(Boolean);
+}
+
+function hasOcrNoise(text) {
+  const safeText = String(text || "");
+
+  if (!safeText.trim()) return false;
+
+  const noisePatterns = [
+    /（묘W3/i,
+    /（표W3/i,
+    /（ZW3/i,
+    /（ZWB/i,
+    /（대째/i,
+    /\bGEQ\b/i,
+    /\bGHD\b/i,
+    /\bCQ9\b/i,
+    /\bQD9\b/i,
+    /\bEWa\b/i,
+    /\bHWa\b/i,
+    /\bCE0\b/i,
+    /\bCEO\b/i,
+    /\bDntjujJan\b/i,
+    /[□■◆◇▲△▶▷]{2,}/,
+  ];
+
+  if (noisePatterns.some((pattern) => pattern.test(safeText))) return true;
+
+  const weirdCount = getWeirdCharacterCount(safeText);
+  const englishCount = countEnglishLetters(safeText);
+  const koreanCount = countKoreanLetters(safeText);
+  const length = cleanPdfText(safeText).length;
+
+  if (length >= 20 && weirdCount >= 8) return true;
+  if (length >= 30 && weirdCount > Math.max(8, (englishCount + koreanCount) * 0.18)) return true;
+
+  return false;
+}
+
+function isMvpReviewPage(pageOrText) {
+  const text = typeof pageOrText === "string"
+    ? pageOrText
+    : [
+        pageOrText?.text,
+        pageOrText?.pdfText,
+        pageOrText?.visionText,
+        ...(Array.isArray(pageOrText?.rawLines) ? pageOrText.rawLines : []),
+      ].filter(Boolean).join(" ");
+
+  return /REVIEW\s*TEST/i.test(text) ||
+    /Write\s+the\s+meaning/i.test(text) ||
+    /Choose\s+the\s+synonym/i.test(text) ||
+    /Choose\s+the\s+synonym\s+of\s+the\s+following\s+words/i.test(text);
+}
+
+function isMvpMeaningOrMetaLine(text) {
+  const safeText = cleanPdfText(text);
+  if (!safeText) return true;
+
+  const koreanCount = countKoreanLetters(safeText);
+  const englishCount = countEnglishLetters(safeText);
+
+  if (koreanCount > 0) return true;
+  if (/^\s*\[[^\]]+\]\s*$/.test(safeText)) return true;
+  if (/^\s*(n|v|a|ad|adv|vt|vi|prep|conj)\.\s/i.test(safeText)) return true;
+  if (/^\s*(n|v|a|ad|adv|vt|vi)\s*[.．]/i.test(safeText)) return true;
+  if (/^\s*\d{4}\s*[★*]+\s*$/.test(safeText)) return true;
+  if (/^\s*[A-Za-z-]+\s*\[[^\]]+\]\s*$/.test(safeText)) return true;
+  if (/=\s*[A-Za-z]/.test(safeText) && englishCount < 120) return true;
+  if (/REVIEW\s*TEST|Write\s+the\s+meaning|Choose\s+the\s+synonym/i.test(safeText)) return true;
+
+  return false;
+}
+
+function hasMvpForbiddenProblemText(text) {
+  const safeText = cleanPdfText(text);
+  if (!safeText) return true;
+  if (countKoreanLetters(safeText) > 0) return true;
+  if (isMvpReviewPage(safeText)) return true;
+  if (isMvpMeaningOrMetaLine(safeText)) return true;
+  return false;
+}
+
+function isMvpSentenceCandidate(sentence, targetWord) {
+  const safeSentence = cleanPdfText(sentence);
+  if (!safeSentence || !targetWord) return false;
+  if (safeSentence.length < 20) return false;
+  if (countKoreanLetters(safeSentence) > 0) return false;
+  if (!isTargetWordFormInSentence(safeSentence, targetWord)) return false;
+  if (isMvpReviewPage(safeSentence)) return false;
+  if (isMvpMeaningOrMetaLine(safeSentence)) return false;
+  return true;
+}
+
+function getMvpTextSourcesFromPage(page) {
+  const rawLines = Array.isArray(page?.rawLines) ? page.rawLines : [];
+  const visionItems = Array.isArray(page?.visionItems) ? page.visionItems : [];
+
+  return [
+    page?.visionText,
+    page?.text,
+    page?.pdfText,
+    rawLines.join("\n"),
+    ...visionItems.flatMap((item) => [
+      item?.exampleSentence,
+      item?.targetSentence,
+      item?.sentence,
+      item?.example,
+      item?.contextText,
+      item?.context,
+      item?.originalText,
+    ]),
+  ].filter(Boolean);
+}
+
+function findMvpTranslationBySentence(lines, sentence) {
+  const rawLines = Array.isArray(lines) ? lines : [];
+  const safeSentence = cleanPdfText(sentence);
+  const key = safeSentence.slice(0, 20).toLowerCase();
+  const lineIndex = rawLines.findIndex((line) => cleanPdfText(line).toLowerCase().includes(key));
+
+  if (lineIndex >= 0) {
+    return findMvpTranslation(rawLines, lineIndex);
+  }
+
+  return "";
+}
+
+function getKoreanInitialChar(value) {
+  const text = String(value || "").trim();
+  const initialList = ["ㄱ", "ㄲ", "ㄴ", "ㄷ", "ㄸ", "ㄹ", "ㅁ", "ㅂ", "ㅃ", "ㅅ", "ㅆ", "ㅇ", "ㅈ", "ㅉ", "ㅊ", "ㅋ", "ㅌ", "ㅍ", "ㅎ"];
+  const firstKorean = [...text].find((char) => /[가-힣]/.test(char));
+
+  if (!firstKorean) return "";
+
+  const code = firstKorean.charCodeAt(0) - 0xac00;
+  if (code < 0 || code > 11171) return "";
+
+  return initialList[Math.floor(code / 588)] || "";
+}
+
+function getShortSourceExamLabel(value) {
+  const text = String(value || "").trim();
+  if (!text) return "";
+
+  const year = text.match(/\b(19|20)\d{2}\b/)?.[0] || "";
+  const cleanedSchoolText = text
+    .replace(/\b(19|20)\d{2}\b/g, " ")
+    .replace(/학년도|년도|대학|대학교|기출|편입|영어|문제/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const initial = getKoreanInitialChar(cleanedSchoolText || text);
+  const fallback = cleanedSchoolText || text;
+
+  if (year && initial) return `${year} ${initial}`;
+  if (year) return year;
+  if (initial) return initial;
+
+  return fallback.slice(0, 6);
+}
+
+function findMvpTranslationAfterLine(lines, lineIndex) {
+  const rawLines = Array.isArray(lines) ? lines : [];
+
+  for (let i = Math.max(0, Number(lineIndex) + 1); i < Math.min(rawLines.length, Number(lineIndex) + 7); i += 1) {
+    const line = cleanPdfText(rawLines[i] || "");
+    if (!line) continue;
+
+    if (/^\s*\d{4}\b/.test(line)) break;
+    if (/=/.test(line) && countKoreanLetters(line) === 0) break;
+    if (/^\s*(n|v|vt|vi|a|ad|adv|prep|conj)\.?\s/i.test(line) && countKoreanLetters(line) === 0) break;
+
+    const koreanCount = countKoreanLetters(line);
+    const englishCount = countEnglishLetters(line);
+
+    if (koreanCount >= 4 && englishCount < Math.max(18, koreanCount * 1.5)) {
+      return line;
+    }
+  }
+
+  return "";
+}
+
+
+function getMvpOcrSourceLines(pageOrText) {
+  const isObject = pageOrText && typeof pageOrText === "object";
+  const rawLines = isObject && Array.isArray(pageOrText.rawLines) ? pageOrText.rawLines : [];
+  const sourceText = isObject
+    ? [pageOrText.visionText, pageOrText.text, pageOrText.pdfText].filter(Boolean).join("\n")
+    : String(pageOrText || "");
+
+  const sourceLines = rawLines.length ? rawLines : String(sourceText || "").split(/\r?\n+/);
+
+  return sourceLines
+    .flatMap((line) => String(line || "").replace(/(\b\d{4}\b)/g, "\n$1 ").split(/\r?\n+/))
+    .map((line) => cleanPdfText(line))
+    .filter(Boolean);
+}
+
+function cleanMvpOcrExampleText(text) {
+  return cleanPdfText(
+    String(text || "")
+      .replace(/\[[^\]\n]{1,40}[\]\)]/g, " ")
+      .replace(/\([A-Za-z]{1,12}:[^)]+?\)/g, " ")
+      .replace(/\bMVP\s*Vol\.?\s*1\b/gi, " ")
+      .replace(/\bDAY\s+\d+\b/gi, " ")
+      .replace(/[★☆*]{1,5}/g, " ")
+      .replace(/[□■◆◇▲△▶▷]/g, " ")
+      .replace(/\s+/g, " ")
+  );
+}
+
+function splitMvpOcrWordBlocks(lines) {
+  const safeLines = Array.isArray(lines) ? lines : [];
+  const blocks = [];
+  let current = [];
+
+  safeLines.forEach((rawLine) => {
+    const line = cleanPdfText(rawLine);
+    if (!line) return;
+
+    const hasWordNumber = /\b\d{4}\b/.test(line);
+
+    if (hasWordNumber && current.length) {
+      blocks.push(current);
+      current = [line];
+      return;
+    }
+
+    current.push(line);
+  });
+
+  if (current.length) blocks.push(current);
+
+  return blocks
+    .map((blockLines) => ({
+      lines: blockLines,
+      text: cleanMvpOcrExampleText(blockLines.join(" ")),
+    }))
+    .filter((block) => block.text);
+}
+
+function removeMvpLeadingHeadword(line, targetWord) {
+  const safeLine = cleanMvpOcrExampleText(line);
+  const forms = getWordForms(targetWord);
+  if (!forms.length) return safeLine;
+
+  const headwordRegex = new RegExp(`^\\s*(?:\\d{4}\\s*)?(?:${forms.map(escapeRegex).join("|")})\\s+(?=[A-Z"“‘])`, "i");
+  return cleanMvpOcrExampleText(safeLine.replace(headwordRegex, ""));
+}
+
+function isMvpHardStopLine(line) {
+  const safeLine = cleanPdfText(line);
+  if (!safeLine) return true;
+  if (countKoreanLetters(safeLine) > 0) return true;
+  if (/=/.test(safeLine)) return true;
+  if (isMvpReviewPage(safeLine)) return true;
+  if (/^\s*\d{4}\b/.test(safeLine)) return true;
+  if (/^\s*(n|v|vt|vi|a|ad|adv|prep|conj)\.?\s/i.test(safeLine)) return true;
+  if (/^\s*(cf|syn|ant)\.?\s/i.test(safeLine)) return true;
+  return false;
+}
+
+function extractEnglishSentencesFromMvpBlock(blockText) {
+  const safeText = cleanMvpOcrExampleText(blockText);
+  const sentenceMatches =
+    safeText.match(/["“‘]?\b[A-Z][A-Za-z0-9,'"“”‘’()\-:;/$%\s]+?[.!?]/g) || [];
+
+  return sentenceMatches
+    .map((sentence) => cleanMvpOcrExampleText(sentence))
+    .filter(Boolean);
+}
+
+function isCleanMvpExampleSentence(sentence, targetWord) {
+  const safeSentence = cleanMvpOcrExampleText(sentence);
+  if (!safeSentence || !targetWord) return false;
+  if (safeSentence.length < 35) return false;
+  if (countKoreanLetters(safeSentence) > 0) return false;
+  if (!isTargetWordFormInSentence(safeSentence, targetWord)) return false;
+  if (isMvpReviewPage(safeSentence)) return false;
+  if (/=/.test(safeSentence)) return false;
+  if (/^\s*\d{4}\b/.test(safeSentence)) return false;
+  if (/^\s*(n|v|vt|vi|a|ad|adv|prep|conj)\.?\s/i.test(safeSentence)) return false;
+  if (/^\s*(cf|syn|ant)\.?\s/i.test(safeSentence)) return false;
+  if (/^\s*[A-Za-z-]+\s*\[[^\]]+[\]\)]?\s*/.test(safeSentence)) return false;
+
+  const englishCount = countEnglishLetters(safeSentence);
+  const weirdCount = getWeirdCharacterCount(safeSentence);
+
+  if (englishCount < 28) return false;
+  if (weirdCount > Math.max(4, englishCount * 0.12)) return false;
+
+  return true;
+}
+
+function extractMvpExampleSentencesFromText(pageOrText, words = []) {
+  const lines = getMvpOcrSourceLines(pageOrText);
+  const blocks = splitMvpOcrWordBlocks(lines);
+  const targetWords = Array.isArray(words) ? words : [];
+  const examples = [];
+  const seen = new Set();
+
+  const addExample = (sentence, word, translation = "") => {
+    const safeSentence = cleanMvpOcrExampleText(sentence);
+    if (!isCleanMvpExampleSentence(safeSentence, word.en)) return;
+
+    const key = `${normalizeEnglishWord(word.en)}-${safeSentence.toLowerCase()}`;
+    if (seen.has(key)) return;
+
+    seen.add(key);
+    examples.push({
+      sentence: safeSentence,
+      translation: cleanPdfText(translation),
+    });
+  };
+
+  blocks.forEach((block) => {
+    const matchedWords = targetWords.filter((word) => {
+      if (!word?.en) return false;
+      return isTargetWordFormInSentence(block.text, word.en);
+    });
+
+    if (!matchedWords.length) return;
+
+    matchedWords.forEach((word) => {
+      extractEnglishSentencesFromMvpBlock(block.text).forEach((sentence) => {
+        addExample(sentence, word, findMvpTranslationBySentence(block.lines, sentence));
+      });
+
+      block.lines.forEach((line, lineIndex) => {
+        if (!isTargetWordFormInSentence(line, word.en)) return;
+
+        const firstLine = removeMvpLeadingHeadword(line, word.en);
+        if (!firstLine) return;
+        if (isMvpHardStopLine(firstLine) && !isTargetWordFormInSentence(firstLine, word.en)) return;
+
+        const sentenceLines = [firstLine];
+
+        for (let nextIndex = lineIndex + 1; nextIndex < Math.min(block.lines.length, lineIndex + 4); nextIndex += 1) {
+          const nextLine = cleanPdfText(block.lines[nextIndex]);
+          if (!nextLine) continue;
+          if (isMvpHardStopLine(nextLine)) break;
+
+          sentenceLines.push(nextLine);
+
+          if (/[.!?]\s*$/.test(cleanMvpOcrExampleText(nextLine))) break;
+        }
+
+        const segment = cleanMvpOcrExampleText(sentenceLines.join(" "));
+        const translation =
+          findMvpTranslationAfterLine(block.lines, lineIndex) ||
+          findMvpTranslationBySentence(block.lines, segment);
+
+        extractEnglishSentencesFromMvpBlock(segment).forEach((sentence) => {
+          addExample(sentence, word, translation || findMvpTranslationBySentence(block.lines, sentence));
+        });
+      });
+    });
+  });
+
+  return examples;
+}
+
+function buildMvpExampleOnlyPages({ pages, words }) {
+  return (Array.isArray(pages) ? pages : []).flatMap((page) => {
+    const exampleItems = extractMvpExampleSentencesFromText(page, words);
+
+    return exampleItems.map((item, index) => ({
+      ...page,
+      pageNo: page.pageNo,
+      text: item.sentence,
+      pdfText: item.sentence,
+      visionText: "",
+      rawLines: item.translation ? [item.sentence, item.translation] : [item.sentence],
+      translation: item.translation || "",
+      explanation: item.translation || "",
+      sourceType: "pdf-text",
+      recognitionEngine: page.recognitionEngine || "pdfjs-text-layer",
+      mvpExampleOnly: true,
+      mvpExampleIndex: index,
+    }));
+  });
+}
+
+function getVisionPromptBySourceMode(sourceMode) {
+  if (sourceMode === "mvp") {
+    return [
+      "이 이미지는 MVP 단어장 페이지입니다.",
+      "기출문제 PDF와 같은 방식으로 분석하세요.",
+      "targetWords에 포함된 단어가 들어간 영어 문장을 찾으세요.",
+      "영어 문장만 exampleSentence, targetSentence, contextText에 넣으세요.",
+      "뜻, 품사, 동의어, 발음기호, 파생어, 한글 해석은 contextText에 넣지 마세요.",
+      "한글 해석은 translation에만 넣으세요.",
+      "한 단어에 영어 예문이 여러 개 있으면 최대 2개까지 candidates로 반환하세요.",
+      "이미지에 실제로 보이는 문장만 반환하고 임의로 만들지 마세요.",
+      "반환은 반드시 JSON만 사용하세요.",
+    ].join("\n");
+  }
+
+  return [
+    "이 이미지는 편입영어 기출문제 또는 지문 스캔본 페이지입니다.",
+    "전달받은 targetWords 목록에 포함된 단어가 실제 지문에 등장하는지 찾으세요.",
+    "등장한 단어마다 해당 단어가 포함된 문장과 앞뒤 문맥을 contextText로 반환하세요.",
+    "targetSentence에는 해당 단어가 포함된 정확한 영어 문장 한 문장을 넣으세요.",
+    "반드시 이미지에 실제로 보이는 원문 문장만 사용하고, 임의로 문장을 새로 만들지 마세요.",
+    "반환은 반드시 JSON만 사용하세요.",
+  ].join("\n");
+}
+
+function normalizeVisionItems(data, sourceMode = "exam", targetWords = []) {
+  const rawItems =
+    data?.items ||
+    data?.candidates ||
+    data?.results ||
+    data?.entries ||
+    data?.words ||
+    [];
+
+  return (Array.isArray(rawItems) ? rawItems : [])
+    .map((item) => {
+      const rawWord = item.word || item.en || item.term || item.vocabulary || item.answerWord || "";
+      const rawText = [
+        item.exampleSentence,
+        item.targetSentence,
+        item.example,
+        item.sentence,
+        item.contextText,
+        item.context,
+        item.originalText,
+      ].filter(Boolean).join(" ");
+
+      const matchedTargetWord =
+        (targetWords || []).find((word) => normalizeEnglishWord(word.en) === normalizeEnglishWord(rawWord)) ||
+        (targetWords || []).find((word) => isTargetWordFormInSentence(rawText, word.en));
+
+      const word = rawWord || matchedTargetWord?.en || "";
+      const meaning = item.meaning || item.ko || item.definition || item.koreanMeaning || matchedTargetWord?.ko || "";
+      const exampleSentence = item.exampleSentence || item.example || item.sentence || "";
+      const contextText = item.contextText || item.context || item.targetSentence || exampleSentence || item.originalText || "";
+      const targetSentence = item.targetSentence || exampleSentence || item.sentence || contextText;
+      const translation = item.translation || item.koTranslation || item.interpretation || item.korean || "";
+      const confidence = item.confidence || item.confidenceLabel || item.certainty || "";
+      const memo = item.memo || item.note || item.reason || "";
+
+      return {
+        ...item,
+        word: String(word || "").trim(),
+        meaning: String(meaning || "").trim(),
+        exampleSentence: cleanPdfText(exampleSentence),
+        contextText: cleanPdfText(contextText),
+        targetSentence: cleanPdfText(targetSentence),
+        translation: String(translation || "").trim(),
+        confidence: String(confidence || "").trim(),
+        memo: String(memo || "").trim(),
+      };
+    })
+    .filter((item) => item.word || item.contextText || item.targetSentence || item.exampleSentence);
+}
+
+async function callVisionContextApi({ pageImage, sourceMode, targetWords, pdfFileName }) {
+  const response = await fetch(VISION_CONTEXT_API_ENDPOINT, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      sourceMode,
+      pageNo: pageImage.pageNo,
+      pdfFileName,
+      imageDataUrl: pageImage.imageDataUrl,
+      words: (targetWords || []).map((word) => ({
+        no: word.no,
+        dayNo: word.dayNo,
+        en: word.en,
+        ko: word.ko,
+      })),
+      targetWords: (targetWords || []).map((word) => ({
+        no: word.no,
+        dayNo: word.dayNo,
+        en: word.en,
+        ko: word.ko,
+      })),
+      prompt: getVisionPromptBySourceMode(sourceMode),
+      expectedJsonShape: {
+        candidates: [
+          {
+            word: "target word",
+            meaning: "Korean meaning only",
+            exampleSentence: "exact English example sentence containing the target word",
+            contextText: "same as exampleSentence for MVP mode",
+            targetSentence: "same as exampleSentence for MVP mode",
+            translation: "Korean translation only",
+            pageNo: pageImage.pageNo,
+            confidence: "상 | 중 | 주의",
+            memo: "short note",
+          },
+        ],
+        fullText: "optional full recognized text",
+      },
+    }),
+  });
+
+  if (!response.ok) {
+    const errorText = await response.text().catch(() => "");
+    throw new Error(
+      `Vision API 서버 요청 실패: ${response.status} ${response.statusText}${errorText ? ` / ${errorText.slice(0, 300)}` : ""}`
+    );
+  }
+
+  const data = await response.json();
+
+  return {
+    ...data,
+    items: normalizeVisionItems(data, sourceMode, targetWords),
+  };
+}
+
+function buildPdfTextLayerData(textContent) {
+  const items = (textContent.items || [])
+    .map((item) => {
+      const transform = item.transform || [];
+      return {
+        str: item.str || "",
+        x: transform[4] || 0,
+        y: transform[5] || 0,
+        width: item.width || 0,
+        height: Math.abs(transform[3] || item.height || 10),
+      };
+    })
+    .filter((item) => String(item.str).trim());
+
+  const textItems = items.map((item) => ({ ...item }));
+  const sortedItems = [...items].sort((a, b) => {
+    if (Math.abs(b.y - a.y) > 3) return b.y - a.y;
+    return a.x - b.x;
+  });
+
+  const lines = [];
+  let currentLine = [];
+  let currentY = null;
+
+  sortedItems.forEach((item) => {
+    if (currentY === null || Math.abs(item.y - currentY) <= 3) {
+      currentLine.push(item);
+      currentY = currentY === null ? item.y : currentY;
+    } else {
+      currentLine.sort((a, b) => a.x - b.x);
+      lines.push(currentLine.map((entry) => entry.str).join(" "));
+      currentLine = [item];
+      currentY = item.y;
+    }
+  });
+
+  if (currentLine.length) {
+    currentLine.sort((a, b) => a.x - b.x);
+    lines.push(currentLine.map((entry) => entry.str).join(" "));
+  }
+
+  return {
+    text: cleanPdfText(lines.join(" ")),
+    rawLines: lines.map((line) => line.trim()).filter(Boolean),
+    textItems,
+  };
+}
+
+function getMatchedWordsInText(text, targetWords = []) {
+  const source = String(text || "");
+  return (Array.isArray(targetWords) ? targetWords : []).filter((word) => {
+    if (!word?.en) return false;
+    return isTargetWordFormInSentence(source, word.en);
+  });
+}
+
+function getPdfTextQualityInfo(text, targetWords = []) {
+  const safeText = cleanPdfText(text);
+  const matchedWords = getMatchedWordsInText(safeText, targetWords);
+  const sentenceCount = splitSentences(safeText).length;
+  const weirdCharacterCount = getWeirdCharacterCount(safeText);
+  const englishLetterCount = countEnglishLetters(safeText);
+  const ocrNoiseScore = hasOcrNoise(safeText) ? weirdCharacterCount + 20 : weirdCharacterCount;
+
+  return {
+    textLength: safeText.length,
+    sentenceCount,
+    weirdCharacterCount,
+    englishLetterCount,
+    ocrNoiseScore,
+    matchedWordCount: matchedWords.length,
+    matchedWords: matchedWords.map((word) => word.en),
+  };
+}
+
+async function extractTextPagesFromPdf(file, onProgress, options = {}) {
+  const buffer = await file.arrayBuffer();
+  const pdf = await pdfjsLib.getDocument({ data: buffer }).promise;
+  const pages = [];
+  const targetWords = options.targetWords || [];
+
+  for (let pageNo = 1; pageNo <= pdf.numPages; pageNo += 1) {
+    if (typeof onProgress === "function") {
+      onProgress({ pageNo, total: pdf.numPages, phase: "text" });
+    }
+
+    const page = await pdf.getPage(pageNo);
+    const viewport = page.getViewport({ scale: 1 });
+
+    let pdfTextLayer = {
+      text: "",
+      rawLines: [],
+      textItems: [],
+    };
+
+    try {
+      const textContent = await page.getTextContent();
+      pdfTextLayer = buildPdfTextLayerData(textContent);
+    } catch (error) {
+      pdfTextLayer = {
+        text: "",
+        rawLines: [],
+        textItems: [],
+      };
+    }
+
+    const qualityInfo = getPdfTextQualityInfo(pdfTextLayer.text, targetWords);
+
+    pages.push({
+      pageNo,
+      text: pdfTextLayer.text || "",
+      pdfText: pdfTextLayer.text || "",
+      visionText: "",
+      rawLines: pdfTextLayer.rawLines,
+      textItems: pdfTextLayer.textItems,
+      visionItems: [],
+      viewportWidth: viewport.width,
+      viewportHeight: viewport.height,
+      sourceType: pdfTextLayer.text ? "pdf-text" : "empty-text-layer",
+      recognitionEngine: pdfTextLayer.text ? "pdfjs-text-layer" : "",
+      recognitionError: "",
+      ...qualityInfo,
+    });
+
+    if (typeof onProgress === "function") {
+      onProgress({ pageNo, total: pdf.numPages, phase: "done" });
+    }
+  }
+
+  return pages;
+}
+
+async function renderPdfPageImageFromFile(file, pageNo, scale = VISION_FALLBACK_RENDER_SCALE) {
+  const buffer = await file.arrayBuffer();
+  const pdf = await pdfjsLib.getDocument({ data: buffer }).promise;
+  const safePageNo = Math.max(1, Math.min(Number(pageNo) || 1, pdf.numPages));
+  const page = await pdf.getPage(safePageNo);
+  const pageImage = await renderPdfPageToImageData(page, scale);
+  pageImage.pageNo = safePageNo;
+  return pageImage;
+}
+
+function getCandidateWordKey(candidate) {
+  return normalizeEnglishWord(candidate?.word || candidate?.answerWord || "");
+}
+
+function getMissingWords(targetWords, candidates) {
+  const usedKeys = new Set(
+    (Array.isArray(candidates) ? candidates : [])
+      .filter((candidate) => candidate?.problemReady !== false)
+      .map((candidate) => getCandidateWordKey(candidate))
+      .filter(Boolean)
+  );
+
+  return (Array.isArray(targetWords) ? targetWords : []).filter((word) => {
+    const key = normalizeEnglishWord(word.en);
+    return key && !usedKeys.has(key);
+  });
+}
+
+function isWeakPageForVision(page, missingWords = [], sourceMode = "exam") {
+  const text = page?.pdfText || page?.text || "";
+  const textLength = Number(page?.textLength ?? text.length) || 0;
+  const sentenceCount = Number(page?.sentenceCount ?? splitSentences(text).length) || 0;
+  const weirdCharacterCount = Number(page?.weirdCharacterCount ?? getWeirdCharacterCount(text)) || 0;
+  const englishLetterCount = Number(page?.englishLetterCount ?? countEnglishLetters(text)) || 0;
+  const ocrNoiseScore = Number(page?.ocrNoiseScore ?? (hasOcrNoise(text) ? weirdCharacterCount + 20 : weirdCharacterCount)) || 0;
+  const hasMissingWordInText = getMatchedWordsInText(text, missingWords).length > 0;
+
+  if (sourceMode === "mvp" && isMvpReviewPage(page)) return false;
+  if (hasMissingWordInText) return true;
+  if (textLength < (sourceMode === "mvp" ? 80 : 120)) return true;
+  if (englishLetterCount < (sourceMode === "mvp" ? 35 : 70)) return true;
+  if (sentenceCount < (sourceMode === "mvp" ? 1 : 2)) return true;
+  if (weirdCharacterCount >= 8) return true;
+  if (ocrNoiseScore >= 18) return true;
+  if (sourceMode === "mvp" && (!Array.isArray(page.rawLines) || page.rawLines.length < 5)) return true;
+  if (sourceMode === "mvp" && hasOcrNoise(text)) return true;
+
+  return false;
+}
+
+function findPagesForVision({ pages, targetWords, sourceMode, maxPages = VISION_FALLBACK_MAX_PAGES }) {
+  const safePages = (Array.isArray(pages) ? pages : []).filter((page) => {
+    if (!page?.pageNo) return false;
+    if (sourceMode === "mvp" && isMvpReviewPage(page)) return false;
+    return true;
+  });
+
+  if (!safePages.length) return [];
+
+  if (sourceMode === "mvp") {
+    return safePages.sort((a, b) => a.pageNo - b.pageNo);
+  }
+
+  const pageByNo = new Map(safePages.map((page) => [Number(page.pageNo), page]));
+  const scored = safePages
+    .map((page) => {
+      const text = page?.pdfText || page?.text || page?.visionText || "";
+      const matchedCount = getMatchedWordsInText(text, targetWords).length;
+      const weakBonus = isWeakPageForVision(page, targetWords, sourceMode) ? 0.3 : 0;
+
+      return {
+        page,
+        score: matchedCount * 10 + weakBonus,
+      };
+    })
+    .filter((item) => item.score > 0)
+    .sort((a, b) => b.score - a.score || a.page.pageNo - b.page.pageNo);
+
+  const selected = [];
+  const seen = new Set();
+
+  const addPage = (pageNo) => {
+    const page = pageByNo.get(Number(pageNo));
+    if (!page || seen.has(page.pageNo)) return;
+    seen.add(page.pageNo);
+    selected.push(page);
+  };
+
+  scored.forEach(({ page }) => {
+    for (let offset = -VISION_PAGE_NEIGHBOR_SPAN; offset <= VISION_PAGE_NEIGHBOR_SPAN; offset += 1) {
+      addPage(Number(page.pageNo) + offset);
+    }
+  });
+
+  if (!selected.length) {
+    safePages.slice(0, maxPages).forEach((page) => addPage(page.pageNo));
+  }
+
+  return selected
+    .sort((a, b) => a.pageNo - b.pageNo)
+    .slice(0, maxPages);
+}
+
+function findWeakPagesForVision({ pages, missingWords, sourceMode }) {
+  return findPagesForVision({
+    pages,
+    targetWords: missingWords,
+    sourceMode,
+    maxPages: VISION_FALLBACK_MAX_PAGES,
+  });
+}
+
+function findPagesForOcrAssist({ pages, missingWords, sourceMode }) {
+  return (Array.isArray(pages) ? pages : [])
+    .filter((page) => {
+      if (!page?.pageNo) return false;
+      if (sourceMode === "mvp" && isMvpReviewPage(page)) return false;
+      if (!missingWords?.length) return true;
+      return getMatchedWordsInText(page?.pdfText || page?.text || "", missingWords).length > 0 || isWeakPageForVision(page, missingWords, sourceMode);
+    })
+    .sort((a, b) => a.pageNo - b.pageNo);
+}
+
+function getCandidateDedupeKey(candidate) {
+  const wordKey = normalizeEnglishWord(candidate?.word || candidate?.answerWord || "");
+  const contextKey = cleanPdfText(candidate?.blankQuestion || candidate?.exampleSentence || candidate?.targetSentence || candidate?.contextText || "").slice(0, 140).toLowerCase();
+  return `${wordKey}-${candidate?.pageNo || ""}-${contextKey}`;
+}
+
+function mergeAndDedupeCandidates(textCandidates = [], visionCandidates = []) {
+  const merged = new Map();
+
+  [...textCandidates, ...visionCandidates].forEach((candidate) => {
+    if (!candidate) return;
+    const key = getCandidateDedupeKey(candidate);
+    const current = merged.get(key);
+
+    if (!current || Number(candidate.score || 0) > Number(current.score || 0)) {
+      merged.set(key, candidate);
+    }
+  });
+
+  return [...merged.values()].sort((a, b) => a.no - b.no || b.score - a.score || a.pageNo - b.pageNo);
+}
+
+async function extractCandidatesWithVisionApi({
+  sourcePdfFile,
+  sourceMode,
+  pages,
+  words,
+  dayWords,
+  allWords,
+  pdfFileName,
+  difficulty,
+  minConfidence,
+  onProgress,
+}) {
+  const targetPages = Array.isArray(pages) ? pages : [];
+  if (!sourcePdfFile || !targetPages.length || !words?.length) return [];
+
+  const visionPages = [];
+
+  for (let index = 0; index < targetPages.length; index += 1) {
+    const basePage = targetPages[index];
+    const pageNo = Number(basePage.pageNo) || index + 1;
+
+    if (typeof onProgress === "function") {
+      onProgress({ pageNo, total: targetPages.length, phase: "render", index: index + 1 });
+    }
+
+    const pageImage = await renderPdfPageImageFromFile(sourcePdfFile, pageNo, VISION_FALLBACK_RENDER_SCALE);
+
+    if (typeof onProgress === "function") {
+      onProgress({ pageNo, total: targetPages.length, phase: "vision", index: index + 1 });
+    }
+
+    let visionResult = {
+      text: "",
+      fullText: "",
+      items: [],
+      error: "",
+    };
+
+    try {
+      visionResult = await callVisionContextApi({
+        pageImage,
+        sourceMode,
+        targetWords: words,
+        pdfFileName,
+      });
+    } catch (error) {
+      visionResult = {
+        text: "",
+        fullText: "",
+        items: [],
+        error: error.message || "Vision API 분석 실패",
+      };
+    }
+
+    const visionText =
+      visionResult.fullText ||
+      visionResult.text ||
+      visionResult.ocrText ||
+      (visionResult.items || [])
+        .map((item) => [item.word, item.meaning, item.exampleSentence, item.contextText, item.translation].filter(Boolean).join(" "))
+        .join(" ");
+
+    visionPages.push({
+      ...basePage,
+      imageDataUrl: pageImage.imageDataUrl,
+      width: pageImage.width,
+      height: pageImage.height,
+      viewportWidth: pageImage.viewportWidth,
+      viewportHeight: pageImage.viewportHeight,
+      renderScale: pageImage.renderScale,
+      text: cleanPdfText(visionText || basePage.text || ""),
+      visionText: cleanPdfText(visionText || ""),
+      rawLines: getOcrRawLines(visionText || basePage.text || ""),
+      visionItems: visionResult.items || [],
+      sourceType: visionText ? "vision-api" : basePage.sourceType || "pdf-text",
+      recognitionEngine: visionText ? "server-vision-api" : basePage.recognitionEngine || "pdfjs-text-layer",
+      recognitionError: visionResult.error || basePage.recognitionError || "",
+    });
+
+    if (typeof onProgress === "function") {
+      onProgress({ pageNo, total: targetPages.length, phase: "done", index: index + 1 });
+    }
+  }
+
+  return extractVisionCandidatesFromPages({
+    words,
+    dayWords,
+    allWords,
+    pages: visionPages,
+    pdfFileName,
+    difficulty,
+    sourceMode,
+    minConfidence,
+    maxCandidatesPerWord: sourceMode === "mvp" ? 2 : 3,
+  });
+}
+
+function createCandidateFromContext({
+  word,
+  page,
+  contextText,
+  targetSentence,
+  exampleSentence = "",
+  translation = "",
+  sourceMode = "exam",
+  sourceFileName,
+  sourceLabel,
+  dayWords,
+  allWords,
+  difficulty,
+  scoreBoost = 0,
+  extraMemo = "",
+}) {
+  const isMvp = sourceMode === "mvp";
+  const safeContextText = cleanPdfText(contextText);
+  const contextSentences = splitSentences(safeContextText);
+  const safeTargetSentence = targetSentence || findTargetSentence(contextSentences, word.en);
+  const safeExampleSentence = exampleSentence || safeTargetSentence;
+  const quality = getContextQuality(safeContextText, word.en);
+  const optionResult = buildOptions(word, dayWords, allWords, difficulty);
+  const mvpProblemReady = !isMvp || Boolean(
+    safeTargetSentence &&
+    isTargetWordFormInSentence(safeTargetSentence, word.en) &&
+    countKoreanLetters(safeTargetSentence) === 0 &&
+    !isMvpReviewPage(safeTargetSentence)
+  );
+
+  return {
+    id: makeId(`${sourceMode}-${word.no}-${page.pageNo}`),
+    selected: false,
+    excluded: false,
+    problemReady: mvpProblemReady,
+    sourceMode,
+    sourceType: sourceMode === "mvp" ? "MVP 단어장 PDF" : "기출문제 PDF",
+    dayNo: word.dayNo,
+    no: word.no,
+    word: word.en,
+    meaning: word.ko,
+    sourceFile: sourceFileName,
+    sourceLabel: sourceLabel || sourceFileName.replace(/\.pdf$/i, ""),
+    sourceExamName: page.sourceExamName || "",
+    pageNo: page.pageNo,
+    recognitionSource: page.sourceType || "image",
+    recognitionEngine: page.recognitionEngine || "",
+    visionText: page.visionText || "",
+    highlightBoxes: getTextMatchBoxes(page, word.en),
+    exampleSentence: safeExampleSentence,
+    contextText: safeContextText,
+    translation,
+    contextSentences,
+    blankContext: blankTargetWordWithForms(safeContextText, word.en),
+    blankQuestion: blankTargetWordWithForms(safeTargetSentence || safeContextText, word.en),
+    options: optionResult.options.map((item) => item.en),
+    optionMeanings: optionResult.options.map((item) => item.ko),
+    answerIndex: optionResult.answerIndex,
+    answerWord: word.en,
+    answerMeaning: word.ko,
+    confidence: quality.confidence,
+    score: quality.score + scoreBoost,
+    sentenceCount: quality.sentenceCount,
+    contextLength: quality.length,
+    weirdCharacterCount: quality.weird,
+    memo: [
+      extraMemo,
+      isMvp && !mvpProblemReady ? "예문 확인 필요" : "",
+      page.sourceType === "vision-api" ? "서버 Vision API 우선 추출" : "",
+      page.sourceType === "pdf-text" ? "PDF OCR 텍스트 보조 추출" : "",
+      page.recognitionError ? `인식 참고: ${page.recognitionError}` : "",
+    ].filter(Boolean).join(" · "),
+  };
+}
+
+function getVisionConfidenceLabel(value) {
+  const text = String(value || "").trim();
+  if (["최상", "상", "중", "주의"].includes(text)) return text;
+  const numeric = Number(text);
+  if (Number.isFinite(numeric)) {
+    if (numeric >= 90) return "최상";
+    if (numeric >= 75) return "상";
+    if (numeric >= 55) return "중";
+  }
+  return "상";
+}
+
+function findMatchingWordForVisionItem(item, words) {
+  const itemWordKey = normalizeEnglishWord(item.word);
+  const sourceText = [
+    item.exampleSentence,
+    item.targetSentence,
+    item.sentence,
+    item.example,
+    item.contextText,
+  ].filter(Boolean).join(" ");
+
+  if (itemWordKey) {
+    const exact = (words || []).find((word) => normalizeEnglishWord(word.en) === itemWordKey);
+    if (exact) return exact;
+  }
+
+  return (words || []).find((word) => isTargetWordFormInSentence(sourceText, word.en));
+}
+
+function extractVisionCandidatesFromPages({
+  words,
+  dayWords,
+  allWords,
+  pages,
+  pdfFileName,
+  difficulty,
+  sourceMode,
+  minConfidence,
+  maxCandidatesPerWord = 3,
+}) {
+  if (sourceMode === "mvp") {
+    const normalizedPages = buildMvpExampleOnlyPages({
+      pages,
+      words,
+    });
+
+    return extractCandidatesFromPages({
+      words,
+      dayWords,
+      allWords,
+      pages: normalizedPages,
+      pdfFileName,
+      difficulty,
+      minConfidence,
+      maxCandidatesPerWord: 2,
+      sourceMode: "mvp",
+    });
+  }
+
+  const candidates = [];
+  const minScore = getMinScoreByConfidence(minConfidence);
+  const grouped = new Map();
+
+  pages.forEach((page) => {
+    const visionItems = Array.isArray(page.visionItems) ? page.visionItems : [];
+
+    visionItems.forEach((item) => {
+      const matchedWord = findMatchingWordForVisionItem(item, words);
+      if (!matchedWord) return;
+
+      const contextText = cleanPdfText(item.contextText || item.targetSentence || item.exampleSentence || "");
+      const targetSentence = cleanPdfText(item.targetSentence || item.exampleSentence || contextText);
+
+      if (!contextText || !targetSentence) return;
+      if (!isTargetWordFormInSentence(contextText, matchedWord.en) && !isTargetWordFormInSentence(targetSentence, matchedWord.en)) return;
+
+      const candidate = createCandidateFromContext({
+        word: matchedWord,
+        page,
+        contextText,
+        targetSentence,
+        exampleSentence: targetSentence,
+        translation: item.translation || "",
+        sourceMode,
+        sourceFileName: pdfFileName,
+        sourceLabel: pdfFileName.replace(/\.pdf$/i, ""),
+        dayWords,
+        allWords,
+        difficulty,
+        scoreBoost: 18,
+        extraMemo: [
+          "기출 Vision API 문맥 추출",
+          item.memo || "",
+        ].filter(Boolean).join(" · "),
+      });
+
+      candidate.confidence = getVisionConfidenceLabel(item.confidence || candidate.confidence);
+      candidate.score = Math.max(candidate.score, minScore + 5);
+
+      const key = `${candidate.no}-${candidate.pageNo}`;
+      if (!grouped.has(key)) grouped.set(key, []);
+      grouped.get(key).push(candidate);
+    });
+  });
+
+  grouped.forEach((items) => {
+    items
+      .sort((a, b) => b.score - a.score || a.pageNo - b.pageNo)
+      .slice(0, maxCandidatesPerWord)
+      .forEach((item) => candidates.push(item));
+  });
+
+  return candidates.sort((a, b) => a.no - b.no || b.score - a.score || a.pageNo - b.pageNo);
+}
+function extractCandidatesFromPages({
+  words,
+  dayWords,
+  allWords,
+  pages,
+  pdfFileName,
+  difficulty,
+  minConfidence,
+  maxCandidatesPerWord = 3,
+  sourceMode = "exam",
+}) {
+  const candidates = [];
+  const minScore = getMinScoreByConfidence(minConfidence);
+  const isMvp = sourceMode === "mvp";
+
+  words.forEach((word) => {
+    const wordCandidates = [];
+
+    pages.forEach((page) => {
+      const sourceText = cleanPdfText(page.text || page.visionText || page.pdfText || "");
+      if (!isTargetWordFormInSentence(sourceText, word.en)) return;
+
+      const sentences = splitSentences(sourceText);
+
+      sentences.forEach((sentence, sentenceIndex) => {
+        const safeSentence = isMvp ? cleanMvpOcrExampleText(sentence) : cleanPdfText(sentence);
+
+        if (!isTargetWordFormInSentence(safeSentence, word.en)) return;
+        if (isMvp && !isCleanMvpExampleSentence(safeSentence, word.en)) return;
+
+        const start = Math.max(0, sentenceIndex - 2);
+        const end = Math.min(sentences.length, sentenceIndex + 3);
+        const contextSentences = sentences.slice(start, end);
+
+        const contextText = isMvp
+          ? safeSentence
+          : cleanPdfText(contextSentences.join(" "));
+
+        const quality = getContextQuality(contextText, word.en);
+
+        if (quality.score < minScore) return;
+        if (!quality.hasTarget) return;
+
+        wordCandidates.push(
+          createCandidateFromContext({
+            word,
+            page: {
+              ...page,
+              text: sourceText,
+              sourceType: isMvp ? "pdf-text" : page.sourceType,
+            },
+            contextText,
+            targetSentence: safeSentence,
+            exampleSentence: safeSentence,
+            sourceMode,
+            sourceFileName: pdfFileName,
+            sourceLabel: isMvp ? "MVP 단어장 PDF" : pdfFileName.replace(/\.pdf$/i, ""),
+            translation: isMvp ? page.translation || "" : "",
+            dayWords,
+            allWords,
+            difficulty,
+            scoreBoost: isMvp ? 10 : 0,
+            extraMemo: isMvp ? "MVP OCR 예문 문장만 추출" : "",
+          })
+        );
+      });
+    });
+
+    wordCandidates
+      .sort((a, b) => b.score - a.score || a.pageNo - b.pageNo)
+      .slice(0, maxCandidatesPerWord)
+      .forEach((item) => candidates.push(item));
+  });
+
+  return candidates.sort((a, b) => a.no - b.no || b.score - a.score || a.pageNo - b.pageNo);
+}
+function findMvpTranslation(lines, sentenceIndex, exampleSentence = "") {
+  const rawLines = Array.isArray(lines) ? lines : [];
+
+  for (let i = Math.max(0, Number(sentenceIndex) + 1); i < Math.min(rawLines.length, Number(sentenceIndex) + 5); i += 1) {
+    const line = cleanPdfText(rawLines[i] || "");
+    if (!line) continue;
+    if (countKoreanLetters(line) >= 6 && countEnglishLetters(line) < countKoreanLetters(line) * 1.4) {
+      return line;
+    }
+  }
+
+  return "";
+}
+
+function extractMvpCandidatesFromPages({
+  words,
+  dayWords,
+  allWords,
+  pages,
+  pdfFileName,
+  difficulty,
+  minConfidence,
+  maxCandidatesPerWord = 2,
+}) {
+  const candidates = [];
+  const minScore = getMinScoreByConfidence(minConfidence);
+
+  words.forEach((word) => {
+    const wordCandidates = [];
+
+    pages.forEach((page) => {
+      if (isMvpReviewPage(page)) return;
+
+      const rawLines = Array.isArray(page.rawLines) ? page.rawLines : [];
+      const sourceText = cleanPdfText(page.visionText || page.text || page.pdfText || rawLines.join(" "));
+
+      if (!sourceText) return;
+      if (!isTargetWordFormInSentence(sourceText, word.en)) return;
+
+      const sentences = splitSentences(sourceText);
+
+      sentences.forEach((sentence) => {
+        const safeSentence = cleanPdfText(sentence);
+
+        if (!safeSentence) return;
+        if (safeSentence.length < 20) return;
+        if (countKoreanLetters(safeSentence) > 0) return;
+        if (!isTargetWordFormInSentence(safeSentence, word.en)) return;
+        if (isMvpReviewPage(safeSentence)) return;
+
+        const quality = getContextQuality(safeSentence, word.en);
+
+        if (quality.score < minScore) return;
+        if (!quality.hasTarget) return;
+
+        const translation = findMvpTranslationBySentence(rawLines, safeSentence);
+
+        wordCandidates.push(
+          createCandidateFromContext({
+            word,
+            page,
+            contextText: safeSentence,
+            targetSentence: safeSentence,
+            exampleSentence: safeSentence,
+            translation,
+            sourceMode: "mvp",
+            sourceFileName: pdfFileName,
+            sourceLabel: "MVP 단어장 PDF",
+            dayWords,
+            allWords,
+            difficulty,
+            scoreBoost: 10,
+            extraMemo: translation ? "MVP 기출 방식 문장 추출" : "MVP 기출 방식 문장 추출 · 해석 수동 확인 필요",
+          })
+        );
+      });
+    });
+
+    const uniqueCandidates = [];
+    const seen = new Set();
+
+    wordCandidates
+      .sort((a, b) => b.score - a.score || a.pageNo - b.pageNo)
+      .forEach((item) => {
+        const key = `${item.no}-${item.pageNo}-${cleanPdfText(item.blankQuestion || item.exampleSentence || item.contextText).slice(0, 100)}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        uniqueCandidates.push(item);
+      });
+
+    uniqueCandidates
+      .slice(0, maxCandidatesPerWord)
+      .forEach((item) => candidates.push(item));
+  });
+
+  return candidates.sort((a, b) => a.no - b.no || b.score - a.score || a.pageNo - b.pageNo);
+}
+
+function normalizeCandidateQuestion(candidate, dayWords, allWords, difficulty = "normal") {
+  if (!candidate) return null;
+
+  const word = {
+    no: candidate.no,
+    en: candidate.word || candidate.answerWord,
+    ko: candidate.meaning || candidate.answerMeaning,
+    dayNo: candidate.dayNo,
+  };
+
+  const isMvp = candidate.sourceMode === "mvp";
+  const rawContextText = cleanPdfText(candidate.contextText || candidate.targetSentence || candidate.exampleSentence || candidate.blankContext || candidate.blankQuestion || "");
+  const contextText = rawContextText;
+  const sentences = splitSentences(contextText);
+  const targetSentence = findTargetSentence(sentences, word.en);
+  const optionResult = buildOptions(word, dayWords, allWords, difficulty);
+
+  let nextOptions = Array.isArray(candidate.options) ? candidate.options.filter(Boolean).slice(0, 4) : [];
+  let nextAnswerIndex = Number.isInteger(candidate.answerIndex) ? candidate.answerIndex : -1;
+
+  if (!nextOptions.length || nextOptions.length < 4) {
+    nextOptions = optionResult.options.map((item) => item.en);
+    nextAnswerIndex = optionResult.answerIndex;
+  }
+
+  const answerKey = normalizeEnglishWord(word.en);
+  const matchedIndex = nextOptions.findIndex((option) => normalizeEnglishWord(option) === answerKey);
+  if (matchedIndex >= 0) nextAnswerIndex = matchedIndex;
+
+  if (matchedIndex < 0 && nextOptions.length) {
+    nextOptions[0] = word.en;
+    nextAnswerIndex = 0;
+  }
+
+  const blankContext = contextText
+    ? blankTargetWordWithForms(contextText, word.en)
+    : "";
+
+  const blankQuestion = candidate.blankQuestion && String(candidate.blankQuestion).includes("______")
+    ? candidate.blankQuestion
+    : blankTargetWordWithForms(targetSentence || contextText, word.en);
+
+  const restoredBlankText = blankQuestion.replace(/______/g, word.en);
+  const hasForbiddenMvpText = isMvp && (
+    countKoreanLetters(restoredBlankText) > 0 ||
+    isMvpReviewPage(restoredBlankText)
+  );
+
+  const problemReady = Boolean(
+    contextText &&
+    blankQuestion &&
+    blankQuestion.includes("______") &&
+    !hasForbiddenMvpText &&
+    Array.isArray(nextOptions) &&
+    nextOptions.length >= 4 &&
+    nextAnswerIndex >= 0
+  );
+
+  return {
+    ...candidate,
+    exampleSentence: candidate.exampleSentence || targetSentence,
+    contextText,
+    targetSentence,
+    blankContext,
+    blankQuestion,
+    options: nextOptions.slice(0, 4),
+    answerIndex: nextAnswerIndex >= 0 ? nextAnswerIndex : 0,
+    answerWord: candidate.answerWord || word.en,
+    answerMeaning: candidate.answerMeaning || word.ko,
+    problemReady,
+    memo: problemReady ? candidate.memo || "" : candidate.memo || "문제화 불가: MVP 예문/빈칸/보기 데이터 확인 필요",
+  };
+}
+
+function getQuestionBodyText(candidate) {
+  const word = candidate?.word || candidate?.answerWord || "";
+  const isMvp = candidate?.sourceMode === "mvp";
+  const blankQuestion = String(candidate?.blankQuestion || "").trim();
+  const blankContext = String(candidate?.blankContext || "").trim();
+  const contextText = String(candidate?.contextText || "").trim();
+
+  if (isMvp) {
+    const restoredBlankQuestion = blankQuestion.replace(/______/g, word);
+
+    if (
+      blankQuestion.includes("______") &&
+      countKoreanLetters(restoredBlankQuestion) === 0 &&
+      !isMvpReviewPage(restoredBlankQuestion)
+    ) {
+      return blankQuestion;
+    }
+
+    const autoBlank = blankTargetWordWithForms(contextText, word);
+    const restoredAutoBlank = autoBlank.replace(/______/g, word);
+
+    if (
+      autoBlank.includes("______") &&
+      countKoreanLetters(restoredAutoBlank) === 0 &&
+      !isMvpReviewPage(restoredAutoBlank)
+    ) {
+      return autoBlank;
+    }
+
+    return "";
+  }
+
+  if (blankQuestion.includes("______")) return blankQuestion;
+  if (blankContext.includes("______")) return blankContext;
+
+  const autoBlank = blankTargetWordWithForms(contextText, word);
+  if (autoBlank.includes("______")) return autoBlank;
+
+  return "";
+}
+
+function getProblemStatus(candidate) {
+  if (!candidate) return { ready: false, label: "후보 없음" };
+
+  const word = candidate.word || candidate.answerWord;
+  const meaning = candidate.meaning || candidate.answerMeaning;
+  const bodyText = getQuestionBodyText(candidate);
+  const options = Array.isArray(candidate.options) ? candidate.options.filter(Boolean) : [];
+  const answerIndex = Number(candidate.answerIndex);
+  const answerKey = normalizeEnglishWord(candidate.answerWord || candidate.word);
+  const hasAnswerOption = options.some((option) => normalizeEnglishWord(option) === answerKey);
+
+  if (!word) return { ready: false, label: "단어 없음" };
+  if (!meaning) return { ready: false, label: "뜻 없음" };
+  if (!candidate.contextText && !candidate.blankContext && !candidate.blankQuestion && !candidate.exampleSentence) return { ready: false, label: "원문 문맥 없음" };
+  if (!bodyText || !bodyText.includes("______")) return { ready: false, label: candidate.sourceMode === "mvp" ? "MVP 예문 확인 필요" : "빈칸 생성 필요" };
+  if (candidate.sourceMode === "mvp" && countKoreanLetters(bodyText.replace(/______/g, word)) > 0) return { ready: false, label: "한글 포함 문장" };
+  if (options.length < 4) return { ready: false, label: "보기 부족" };
+  if (!Number.isInteger(answerIndex) || answerIndex < 0) return { ready: false, label: "정답 번호 없음" };
+  if (!hasAnswerOption) return { ready: false, label: "정답 보기 불일치" };
+
+  return { ready: true, label: "문제화 가능" };
+}
+
+function getPrintableCandidates(candidates, dayWords, allWords, difficulty) {
+  return candidates
+    .filter((item) => item.selected && !item.excluded)
+    .map((item) => normalizeCandidateQuestion(item, dayWords, allWords, difficulty))
+    .map((item) => {
+      const status = getProblemStatus(item);
+      return {
+        ...item,
+        problemReady: status.ready,
+        problemStatusLabel: status.label,
+      };
+    })
+    .filter((item) => item?.problemReady);
+}
+
+function getLimitedPrintableCandidates(candidates, settings) {
+  const printable = Array.isArray(candidates) ? candidates : [];
+  if ((settings?.questionCountMode || "all") === "all") return printable;
+
+  const limit = Math.max(1, Number(settings?.questionCount) || 10);
+  return printable.slice(0, limit);
+}
+
+function hasStoredExcelProblem(word) {
+  return Boolean(
+    cleanPdfText(word?.storedExample || "") ||
+    cleanPdfText(word?.storedBlankQuestion || "")
+  );
+}
+
+function getStoredExcelProblemKey({ no, word, example }) {
+  return [
+    Number(no) || "",
+    normalizeEnglishWord(word),
+    cleanPdfText(example || "").toLowerCase(),
+  ].join("::");
+}
+
+function parseStoredAnswerText(answerText, fallbackWord, fallbackMeaning) {
+  const text = cleanPdfText(answerText || "");
+  if (!text) {
+    return {
+      answerWord: fallbackWord,
+      answerMeaning: fallbackMeaning,
+    };
+  }
+
+  const withoutCircle = text.replace(/^[①②③④⑤⑥⑦⑧⑨⑩]\s*/g, "").trim();
+  const [rawWord, ...meaningParts] = withoutCircle.split("/");
+
+  return {
+    answerWord: cleanPdfText(rawWord || fallbackWord),
+    answerMeaning: cleanPdfText(meaningParts.join("/").trim() || fallbackMeaning),
+  };
+}
+
+function createCandidateFromStoredExcelWord({ word, dayWords, allWords, difficulty }) {
+  if (!hasStoredExcelProblem(word)) return null;
+
+  const answerInfo = parseStoredAnswerText(word.storedAnswer, word.en, word.ko);
+  const contextText = cleanPdfText(word.storedExample || word.storedBlankQuestion || "");
+  const blankQuestion = cleanPdfText(
+    word.storedBlankQuestion || blankTargetWordWithForms(contextText, word.en)
+  );
+
+  if (!contextText || !blankQuestion) return null;
+
+  const answerWord = {
+    no: word.no,
+    dayNo: word.dayNo,
+    en: answerInfo.answerWord || word.en,
+    ko: answerInfo.answerMeaning || word.ko,
+  };
+
+  const optionResult = buildOptions(answerWord, dayWords, allWords, difficulty);
+  let options = optionResult.options.map((item) => item.en);
+  let optionMeanings = optionResult.options.map((item) => item.ko);
+  let answerIndex = options.findIndex((option) => normalizeEnglishWord(option) === normalizeEnglishWord(word.en));
+
+  if (answerIndex < 0 && options.length) {
+    options[0] = word.en;
+    optionMeanings[0] = word.ko;
+    answerIndex = 0;
+  }
+
+  return {
+    id: makeId(`excel-bank-${word.no}-${word.rowIndex}`),
+    selected: false,
+    excluded: false,
+    problemReady: true,
+    sourceMode: "excel-bank",
+    sourceType: "엑셀 문제은행",
+    dayNo: word.dayNo,
+    no: word.no,
+    word: word.en,
+    meaning: word.ko,
+    sourceFile: "엑셀 문제은행",
+    sourceLabel: "엑셀 문제은행",
+    sourceExamName: word.sourceExamName || "",
+    pageNo: word.storedPdfPage || "",
+    recognitionSource: "excel-bank",
+    recognitionEngine: "excel-saved-data",
+    visionText: "",
+    highlightBoxes: [],
+    exampleSentence: contextText,
+    contextText,
+    targetSentence: contextText,
+    translation: word.storedTranslation || "",
+    contextSentences: splitSentences(contextText),
+    blankContext: blankTargetWordWithForms(contextText, word.en),
+    blankQuestion,
+    options,
+    optionMeanings,
+    answerIndex: answerIndex >= 0 ? answerIndex : 0,
+    answerWord: word.en,
+    answerMeaning: word.ko,
+    confidence: "검수완료",
+    score: 999,
+    sentenceCount: splitSentences(contextText).length,
+    contextLength: contextText.length,
+    weirdCharacterCount: 0,
+    memo: "엑셀 문제은행 저장값",
+  };
+}
+
+function createStoredExcelCandidatesFromWords({ words, dayWords, allWords, difficulty }) {
+  return (Array.isArray(words) ? words : [])
+    .filter((word) => hasStoredExcelProblem(word))
+    .map((word) =>
+      createCandidateFromStoredExcelWord({
+        word,
+        dayWords: Array.isArray(dayWords) && dayWords.length ? dayWords : allWords,
+        allWords,
+        difficulty,
+      })
+    )
+    .filter(Boolean);
+}
+
+function filterWordsWithoutStoredProblems(targetWords, candidates) {
+  const storedKeys = new Set(
+    (Array.isArray(candidates) ? candidates : [])
+      .filter((candidate) => candidate?.sourceMode === "excel-bank")
+      .filter((candidate) => candidate?.problemReady !== false)
+      .map((candidate) => `${Number(candidate.no) || ""}-${normalizeEnglishWord(candidate.word || candidate.answerWord)}`)
+  );
+
+  return (Array.isArray(targetWords) ? targetWords : []).filter((word) => {
+    const key = `${Number(word.no) || ""}-${normalizeEnglishWord(word.en)}`;
+    return !storedKeys.has(key);
+  });
+}
+
+function getExcelBankRowFromWord(word, order = 0) {
+  return {
+    no: word.no || "",
+    day: `day ${word.dayNo || parseDayNoFromExcelValue("", word.no)}`,
+    word: word.en || "",
+    meaning: word.ko || "",
+    example: word.storedExample || "",
+    translation: word.storedTranslation || "",
+    pageNo: word.storedPdfPage || "",
+    blankQuestion: word.storedBlankQuestion || "",
+    answer: word.storedAnswer || "",
+    sourceExamName: word.sourceExamName || "",
+    order,
+  };
+}
+
+function getExcelBankRowFromCandidate(candidate, order = 0) {
+  const normalized = candidate || {};
+  const answerWord = normalized.answerWord || normalized.word || "";
+  const answerMeaning = normalized.answerMeaning || normalized.meaning || "";
+
+  return {
+    no: normalized.no || "",
+    day: `day ${normalized.dayNo || parseDayNoFromExcelValue("", normalized.no)}`,
+    word: normalized.word || answerWord || "",
+    meaning: normalized.meaning || answerMeaning || "",
+    example: normalized.contextText || normalized.exampleSentence || normalized.targetSentence || "",
+    translation: normalized.translation || "",
+    pageNo: normalized.pageNo || "",
+    blankQuestion: normalized.blankQuestion || "",
+    answer: `${answerWord} / ${answerMeaning}`.trim(),
+    sourceExamName: normalized.sourceExamName || "",
+    order,
+  };
+}
+
+function saveCandidatesToExcel({ candidates, vocabWorkbook, vocabSheetName, vocabFile, words, dayWords, allWords, difficulty }) {
+  const usedCandidates = getPrintableCandidates(candidates, dayWords, allWords, difficulty);
+
+  if (!usedCandidates.length) {
+    throw new Error("엑셀에 저장할 최종 검수 문제가 없습니다. 사용할 후보를 체크하고 문제화 가능한 상태로 수정해주세요.");
+  }
+
+  if (!vocabWorkbook || !vocabSheetName) {
+    throw new Error("원본 엑셀 정보를 찾을 수 없습니다. 단어장을 다시 업로드해주세요.");
+  }
+
+  const workbook = cloneWorkbook(vocabWorkbook);
+
+  if (!workbook.Sheets[vocabSheetName]) {
+    throw new Error("원본 엑셀 시트를 찾을 수 없습니다.");
+  }
+
+  const headers = [
+    "번호",
+    "DAY",
+    "단어",
+    "뜻",
+    "예문",
+    "해석",
+    "PDF 페이지",
+    "빈칸 문제",
+    "정답",
+    "출제 학교",
+  ];
+
+  const rows = (Array.isArray(words) ? words : []).map((word, index) => getExcelBankRowFromWord(word, index));
+  const existingByProblemKey = new Map();
+
+  rows.forEach((row, index) => {
+    const key = getStoredExcelProblemKey({
+      no: row.no,
+      word: row.word,
+      example: row.example,
+    });
+
+    if (cleanPdfText(row.example)) {
+      existingByProblemKey.set(key, index);
+    }
+  });
+
+  usedCandidates.forEach((candidate, index) => {
+    const row = getExcelBankRowFromCandidate(candidate, rows.length + index);
+    const problemKey = getStoredExcelProblemKey({
+      no: row.no,
+      word: row.word,
+      example: row.example,
+    });
+
+    if (existingByProblemKey.has(problemKey)) {
+      rows[existingByProblemKey.get(problemKey)] = {
+        ...rows[existingByProblemKey.get(problemKey)],
+        ...row,
+      };
+      return;
+    }
+
+    const reusableEmptyIndex = rows.findIndex((item) => {
+      return (
+        Number(item.no) === Number(row.no) &&
+        normalizeEnglishWord(item.word) === normalizeEnglishWord(row.word) &&
+        !cleanPdfText(item.example) &&
+        !cleanPdfText(item.blankQuestion)
+      );
+    });
+
+    if (reusableEmptyIndex >= 0) {
+      rows[reusableEmptyIndex] = {
+        ...rows[reusableEmptyIndex],
+        ...row,
+        order: rows[reusableEmptyIndex].order,
+      };
+
+      if (cleanPdfText(row.example)) {
+        existingByProblemKey.set(problemKey, reusableEmptyIndex);
+      }
+
+      return;
+    }
+
+    rows.push(row);
+
+    if (cleanPdfText(row.example)) {
+      existingByProblemKey.set(problemKey, rows.length - 1);
+    }
+  });
+
+  const sortedRows = rows
+    .filter((row) => row.word && row.meaning)
+    .sort((a, b) => {
+      const noDiff = (Number(a.no) || 0) - (Number(b.no) || 0);
+      if (noDiff !== 0) return noDiff;
+      return (Number(a.order) || 0) - (Number(b.order) || 0);
+    });
+
+  const aoa = [
+    headers,
+    ...sortedRows.map((row) => [
+      row.no,
+      row.day,
+      row.word,
+      row.meaning,
+      row.example,
+      row.translation,
+      row.pageNo,
+      row.blankQuestion,
+      row.answer,
+      row.sourceExamName,
+    ]),
+  ];
+
+  const sheet = XLSX.utils.aoa_to_sheet(aoa);
+
+  sheet["!cols"] = [
+    { wch: 8 },
+    { wch: 10 },
+    { wch: 18 },
+    { wch: 34 },
+    { wch: 68 },
+    { wch: 58 },
+    { wch: 12 },
+    { wch: 68 },
+    { wch: 34 },
+    { wch: 22 },
+  ];
+
+  workbook.Sheets[vocabSheetName] = sheet;
+
+  const baseName = getSafeFileBaseName(vocabFile?.name, "MVP1");
+  XLSX.writeFile(workbook, `${baseName}_누적문제은행.xlsx`);
+}
+
+async function renderPdfPageToDataUrl(file, pageNo, scale = 1.25) {
+  if (!file || !pageNo) return "";
+
+  const buffer = await file.arrayBuffer();
+  const pdf = await pdfjsLib.getDocument({ data: buffer }).promise;
+  const safePageNo = Math.max(1, Math.min(Number(pageNo) || 1, pdf.numPages));
+  const page = await pdf.getPage(safePageNo);
+  const viewport = page.getViewport({ scale });
+  const canvas = document.createElement("canvas");
+  const context = canvas.getContext("2d");
+
+  canvas.width = viewport.width;
+  canvas.height = viewport.height;
+
+  await page.render({
+    canvasContext: context,
+    viewport,
+  }).promise;
+
+  return canvas.toDataURL("image/png");
+}
+
+function truncateText(value, maxLength) {
+  const text = String(value || "").trim();
+
+  if (!maxLength || text.length <= maxLength) return text;
+
+  return `${text.slice(0, maxLength).trim()}…`;
+}
+
+function createEl(tag, styles = {}, text) {
+  const el = document.createElement(tag);
+  Object.assign(el.style, styles);
+  if (text !== undefined) el.appendChild(document.createTextNode(String(text ?? "")));
+  return el;
+}
+
+function createExportHeader(settings, meta = {}, mode = "question") {
+  const compact = mode === "question";
+
+  const header = createEl("div", {
+    backgroundColor: "#1e3a8a",
+    color: "#ffffff",
+    borderRadius: compact ? "10px" : "12px",
+    padding: compact ? "8px 12px" : "11px 14px",
+    marginBottom: compact ? "8px" : "10px",
+    fontFamily: "Pretendard, Noto Sans KR, Malgun Gothic, Arial, sans-serif",
+  });
+
+  const title = createEl("div", {
+    fontSize: mode === "answer" ? "21px" : "22px",
+    lineHeight: "1.05",
+    fontWeight: "900",
+    letterSpacing: "-0.04em",
+  }, mode === "answer" ? settings.answerTitle : settings.title);
+
+  const subTitle = createEl("div", {
+    marginTop: compact ? "3px" : "5px",
+    color: "#dbeafe",
+    fontSize: compact ? "8.5px" : "10px",
+    fontWeight: "800",
+    display: "flex",
+    flexWrap: "wrap",
+    gap: "6px",
+  });
+
+  const subItems = [];
+  if (settings.showDate) subItems.push(getTodayKoreanString());
+  if (settings.showDay && meta.dayLabel) subItems.push(meta.dayLabel);
+  if (settings.showQuestionCount) subItems.push(`${meta.count || 0}문항`);
+  if (meta.sourceLabel) subItems.push(meta.sourceLabel);
+
+  subTitle.textContent = subItems.join(" · ");
+
+  header.appendChild(title);
+  header.appendChild(subTitle);
+
+  return header;
+}
+
+function createQuestionPdfPage(pageItems, startIndex, settings, meta) {
+  const page = createEl("div", {
+    width: "794px",
+    minHeight: "1123px",
+    boxSizing: "border-box",
+    padding: settings.autoFit ? "18px 24px" : "22px 28px",
+    backgroundColor: "#ffffff",
+    color: "#0f172a",
+    fontFamily: "Pretendard, Noto Sans KR, Malgun Gothic, Arial, sans-serif",
+  });
+
+  page.appendChild(createExportHeader(settings, meta, "question"));
+
+  const content = createEl("div", {
+    columnCount: "1",
+    columnGap: "0",
+  });
+
+  pageItems.forEach((item, localIndex) => {
+    const questionNo = startIndex + localIndex + 1;
+    const questionBody = getQuestionBodyText(item);
+    const sourceExamShortLabel = getShortSourceExamLabel(item.sourceExamName);
+
+    const block = createEl("section", {
+      marginBottom: `${Math.max(3, settings.questionItemGap)}px`,
+      padding: "7px 9px",
+      border: "1px solid #cbd5e1",
+      borderRadius: "10px",
+      backgroundColor: "#ffffff",
+      breakInside: "avoid",
+      WebkitColumnBreakInside: "avoid",
+      pageBreakInside: "avoid",
+    });
+
+    const metaLine = createEl("div", {
+      marginBottom: "4px",
+      display: "flex",
+      alignItems: "center",
+      justifyContent: "space-between",
+      gap: "8px",
+      color: "#1e3a8a",
+      fontSize: `${Math.max(8, settings.questionFontSize - 0.2)}px`,
+      fontWeight: "900",
+      lineHeight: "1.15",
+    });
+
+    metaLine.appendChild(createEl("span", {
+      minWidth: "0",
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+      whiteSpace: "nowrap",
+    }, `${questionNo}. ${settings.subTitle || "다음 글의 빈칸에 들어갈 말로 가장 적절한 것을 고르시오."}`));
+
+    if (sourceExamShortLabel) {
+      metaLine.appendChild(createEl("span", {
+        color: "#1e3a8a",
+        fontSize: "8px",
+        fontWeight: "900",
+        whiteSpace: "nowrap",
+      }, `[${sourceExamShortLabel}]`));
+    }
+
+    block.appendChild(metaLine);
+
+    const context = createEl("p", {
+      margin: "0 0 5px",
+      padding: "6px 8px",
+      border: "1px solid #e2e8f0",
+      borderRadius: "8px",
+      backgroundColor: "#f8fafc",
+      fontSize: `${settings.questionFontSize}px`,
+      fontWeight: "650",
+      lineHeight: String(settings.questionLineHeight),
+      whiteSpace: "pre-wrap",
+      overflowWrap: "break-word",
+      wordBreak: "keep-all",
+    }, questionBody);
+    block.appendChild(context);
+
+    const options = createEl("div", {
+      display: "grid",
+      gridTemplateColumns: "1fr 1fr",
+      gap: "2px 12px",
+      fontSize: `${Math.max(7.8, settings.questionFontSize - 0.3)}px`,
+      lineHeight: "1.15",
+      fontWeight: "850",
+      color: "#334155",
+    });
+
+    (item.options || []).slice(0, 4).forEach((option, optionIndex) => {
+      options.appendChild(createEl("div", {}, `${toCircleNumber(optionIndex + 1)} ${option}`));
+    });
+
+    block.appendChild(options);
+    content.appendChild(block);
+  });
+
+  page.appendChild(content);
+
+  return page;
+}
+
+function createAnswerPdfPage(pageItems, startIndex, settings, meta) {
+  const page = createEl("div", {
+    width: "794px",
+    minHeight: "1123px",
+    boxSizing: "border-box",
+    padding: "26px 34px",
+    backgroundColor: "#ffffff",
+    color: "#0f172a",
+    fontFamily: "Pretendard, Noto Sans KR, Malgun Gothic, Arial, sans-serif",
+  });
+
+  page.appendChild(createExportHeader(settings, meta, "answer"));
+
+  const list = createEl("div", {
+    display: "grid",
+    gridTemplateColumns: "1fr",
+    gap: `${settings.answerItemGap}px`,
+  });
+
+  pageItems.forEach((item, localIndex) => {
+    const questionNo = startIndex + localIndex + 1;
+    const answerIndex = item.answerIndex ?? 0;
+    const answerNo = toCircleNumber(answerIndex + 1);
+    const answerWord = item.answerWord || item.word;
+    const answerMeaning = item.answerMeaning || item.meaning;
+    const sourceExamName = String(item.sourceExamName || "").trim();
+
+    const block = createEl("section", {
+      padding: "9px 11px",
+      border: "1px solid #cbd5e1",
+      borderRadius: "10px",
+      backgroundColor: "#f8fafc",
+      fontSize: `${settings.answerFontSize}px`,
+      lineHeight: String(settings.answerLineHeight),
+      breakInside: "avoid",
+      pageBreakInside: "avoid",
+    });
+
+    const answerLine = createEl("div", {
+      display: "flex",
+      alignItems: "flex-start",
+      justifyContent: "space-between",
+      gap: "10px",
+      color: "#1e3a8a",
+      fontWeight: "900",
+      marginBottom: "5px",
+    });
+
+    answerLine.appendChild(createEl("span", {}, `${questionNo}. 정답 ${answerNo} ${answerWord} / ${answerMeaning}`));
+
+    if (sourceExamName) {
+      answerLine.appendChild(createEl("span", {
+        color: "#1e3a8a",
+        fontSize: `${Math.max(8, settings.answerFontSize - 1)}px`,
+        fontWeight: "900",
+        whiteSpace: "nowrap",
+      }, `[${sourceExamName}]`));
+    }
+
+    block.appendChild(answerLine);
+
+    const optionMeaningRows = (item.options || []).slice(0, 4).map((option, optionIndex) => ({
+      option,
+      meaning: item.optionMeanings?.[optionIndex] || "",
+      isAnswer: optionIndex === answerIndex,
+      label: toCircleNumber(optionIndex + 1),
+    }));
+
+    if (optionMeaningRows.length) {
+      const optionBox = createEl("div", {
+        marginTop: "5px",
+        marginBottom: item.translation ? "6px" : "0",
+        padding: "7px 8px",
+        borderRadius: "8px",
+        backgroundColor: "#ffffff",
+        border: "1px solid #e2e8f0",
+      });
+
+      optionBox.appendChild(createEl("div", {
+        marginBottom: "4px",
+        color: "#475569",
+        fontSize: `${Math.max(8, settings.answerFontSize - 1)}px`,
+        fontWeight: "900",
+      }, "보기 뜻"));
+
+      optionMeaningRows.forEach((row) => {
+        const optionText = `${row.label} ${row.option}${row.meaning ? ` / ${row.meaning}` : ""}`;
+
+        optionBox.appendChild(createEl("div", {
+          marginTop: "2px",
+          color: row.isAnswer ? "#1e3a8a" : "#b45353",
+          backgroundColor: row.isAnswer ? "#eff6ff" : "#fff1f2",
+          borderRadius: "6px",
+          padding: "2px 5px",
+          fontWeight: row.isAnswer ? "900" : "800",
+        }, optionText));
+      });
+
+      block.appendChild(optionBox);
+    }
+
+    if (settings.showTranslation && item.translation) {
+      block.appendChild(createEl("div", {
+        marginTop: "4px",
+        color: "#334155",
+        fontWeight: "750",
+      }, `해석: ${item.translation}`));
+    }
+
+    list.appendChild(block);
+  });
+
+  page.appendChild(list);
+
+  return page;
+}
+
+function buildPrintDocumentHtml(pages, title) {
+  const styles = `
+    <style>
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        background: #ffffff;
+        color: #0f172a;
+        font-family: Pretendard, "Noto Sans KR", "Malgun Gothic", Arial, sans-serif;
+      }
+      .print-page {
+        width: 210mm;
+        min-height: 297mm;
+        margin: 0 auto;
+        page-break-after: always;
+        background: #ffffff;
+      }
+      .print-page:last-child {
+        page-break-after: auto;
+      }
+      @page {
+        size: A4;
+        margin: 0;
+      }
+      @media print {
+        body {
+          -webkit-print-color-adjust: exact;
+          print-color-adjust: exact;
+        }
+      }
+    </style>
+  `;
+
+  const pageHtml = pages
+    .map((page) => `<div class="print-page">${page.outerHTML}</div>`)
+    .join("");
+
+  return `
+    <!doctype html>
+    <html>
+      <head>
+        <meta charset="utf-8" />
+        <title>${title}</title>
+        ${styles}
+      </head>
+      <body>
+        ${pageHtml}
+        <script>
+          window.onload = function () {
+            setTimeout(function () {
+              window.focus();
+              window.print();
+            }, 300);
+          };
+        </script>
+      </body>
+    </html>
+  `;
+}
+
+async function exportCandidatesPdf({
+  candidates,
+  type = "question",
+  settings,
+  meta,
+}) {
+  const printable = candidates || [];
+  if (!printable.length) {
+    throw new Error(type === "answer" ? "정답지로 만들 사용 후보가 없습니다." : "문제지로 만들 사용 후보가 없습니다.");
+  }
+
+  const perPage = type === "answer" ? 14 : 10;
+
+  const pages = [];
+  for (let i = 0; i < printable.length; i += perPage) {
+    const pageItems = printable.slice(i, i + perPage);
+    const page = type === "answer"
+      ? createAnswerPdfPage(pageItems, i, settings, meta)
+      : createQuestionPdfPage(pageItems, i, settings, meta);
+
+    pages.push(page);
+  }
+
+  const printTitle = type === "answer" ? settings.answerTitle : settings.title;
+  const printWindow = window.open("", "_blank", "width=900,height=1000");
+
+  if (!printWindow) {
+    throw new Error("인쇄 창을 열 수 없습니다. 브라우저 팝업 차단을 해제해주세요.");
+  }
+
+  printWindow.document.open();
+  printWindow.document.write(buildPrintDocumentHtml(pages, printTitle));
+  printWindow.document.close();
+}
+function downloadCandidatesAsTxt(candidates, dayWords, allWords, difficulty) {
+  const usedCandidates = getPrintableCandidates(candidates, dayWords, allWords, difficulty);
+  const text = usedCandidates
+    .map((item, index) => {
+      const optionText = item.options
+        .map((option, optionIndex) => `${toCircleNumber(optionIndex + 1)} ${option}`)
+        .join("   ");
+
+      return [
+        `${String(index + 1).padStart(2, "0")}. [DAY ${item.dayNo}] ${item.word} / ${item.meaning}`,
+        `출처: ${item.sourceType || item.sourceLabel} / PDF p.${item.pageNo} / 인식 확실도: ${item.confidence}`,
+        item.translation ? `해석: ${item.translation}` : "",
+        "",
+        item.blankContext,
+        "",
+        optionText,
+        `정답: ${toCircleNumber((item.answerIndex ?? 0) + 1)} ${item.answerWord} / ${item.answerMeaning}`,
+      ].filter((line) => line !== "").join("\n");
+    })
+    .join("\n\n━━━━━━━━━━━━━━━━━━━━\n\n");
+
+  const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "기출문맥_샘플문제.txt";
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+export default function ExamContextExtractorPanel() {
+  const [activeStep, setActiveStep] = useState("upload");
+  const [sourceMode, setSourceMode] = useState("exam");
+
+  const [vocabFile, setVocabFile] = useState(null);
+  const [vocabWorkbookInfo, setVocabWorkbookInfo] = useState(null);
+  const [problemPdfFile, setProblemPdfFile] = useState(null);
+  const [answerPdfFile, setAnswerPdfFile] = useState(null);
+
+  const [words, setWords] = useState([]);
+  const [pages, setPages] = useState([]);
+  const [candidates, setCandidates] = useState([]);
+  const [selectedCandidateId, setSelectedCandidateId] = useState("");
+
+  const [selectedDayNos, setSelectedDayNos] = useState([1]);
+  const [rangeMode, setRangeMode] = useState("1-10");
+  const [difficulty, setDifficulty] = useState("normal");
+  const [minConfidence, setMinConfidence] = useState("중");
+  const [extractionMode, setExtractionMode] = useState(DEFAULT_EXTRACTION_MODE);
+
+  const [exportSettings, setExportSettings] = useState(DEFAULT_EXPORT_SETTINGS);
+
+  const [loading, setLoading] = useState(false);
+  const [pdfExporting, setPdfExporting] = useState("");
+  const [progressMessage, setProgressMessage] = useState("");
+  const [errorMessage, setErrorMessage] = useState("");
+  const [editingCandidate, setEditingCandidate] = useState(null);
+  const [pdfPreviewScale, setPdfPreviewScale] = useState(1.2);
+  const [pdfPreviewUrl, setPdfPreviewUrl] = useState("");
+  const [pdfPreviewLoading, setPdfPreviewLoading] = useState(false);
+  const [pdfPreviewError, setPdfPreviewError] = useState("");
+  const [pdfPreviewObjectUrl, setPdfPreviewObjectUrl] = useState("");
+  const [bulkSourceExamName, setBulkSourceExamName] = useState("");
+
+  const dayOptions = useMemo(() => splitIntoDayOptions(words), [words]);
+
+  const selectedDayInfos = useMemo(() => {
+    return dayOptions.filter((item) => selectedDayNos.includes(item.dayNo));
+  }, [dayOptions, selectedDayNos]);
+
+  const selectedDayLabel = useMemo(() => {
+    if (!selectedDayInfos.length) return "DAY 선택 없음";
+    return selectedDayInfos.map((item) => `DAY ${item.dayNo}`).join(", ");
+  }, [selectedDayInfos]);
+
+  const selectedDayWords = useMemo(() => {
+    return words.filter((word) => selectedDayNos.includes(word.dayNo));
+  }, [words, selectedDayNos]);
+
+  const selectedRangeWords = useMemo(() => {
+    if (!selectedDayWords.length) return [];
+
+    if (rangeMode === "all") return selectedDayWords;
+
+    const [startText, endText] = rangeMode.split("-");
+    const localStart = Number(startText) || 1;
+    const localEnd = Number(endText) || DAY_SIZE;
+
+    return selectedDayWords.filter((word) => {
+      const localNo = ((Number(word.no) - 1) % DAY_SIZE) + 1;
+      return localNo >= localStart && localNo <= localEnd;
+    });
+  }, [rangeMode, selectedDayWords]);
+
+  const visibleCandidates = useMemo(() => {
+    return candidates.filter((item) => selectedDayNos.includes(item.dayNo));
+  }, [candidates, selectedDayNos]);
+
+  const normalizedVisibleCandidates = useMemo(() => {
+    return visibleCandidates.map((item) => normalizeCandidateQuestion(item, selectedDayWords, words, difficulty));
+  }, [difficulty, selectedDayWords, visibleCandidates, words]);
+
+  const selectedCandidate = useMemo(() => {
+    const found = normalizedVisibleCandidates.find((item) => item.id === selectedCandidateId) || normalizedVisibleCandidates[0] || null;
+    return found;
+  }, [normalizedVisibleCandidates, selectedCandidateId]);
+
+  const allPrintableCandidates = useMemo(() => {
+    return getPrintableCandidates(candidates, selectedDayWords, words, difficulty);
+  }, [candidates, difficulty, selectedDayWords, words]);
+
+  const printableCandidates = useMemo(() => {
+    return getLimitedPrintableCandidates(allPrintableCandidates, exportSettings);
+  }, [allPrintableCandidates, exportSettings]);
+
+  const sourcePdfFile = problemPdfFile;
+
+  useEffect(() => {
+    if (!sourcePdfFile) {
+      setPdfPreviewObjectUrl("");
+      return undefined;
+    }
+
+    const objectUrl = URL.createObjectURL(sourcePdfFile);
+    setPdfPreviewObjectUrl(objectUrl);
+
+    return () => {
+      URL.revokeObjectURL(objectUrl);
+    };
+  }, [sourcePdfFile]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    const run = async () => {
+      if (!sourcePdfFile || !selectedCandidate?.pageNo) {
+        setPdfPreviewUrl("");
+        setPdfPreviewError("");
+        return;
+      }
+
+      setPdfPreviewLoading(true);
+      setPdfPreviewError("");
+
+      try {
+        const dataUrl = await renderPdfPageToDataUrl(sourcePdfFile, selectedCandidate.pageNo, pdfPreviewScale);
+        if (!cancelled) setPdfPreviewUrl(dataUrl);
+      } catch (error) {
+        if (!cancelled) {
+          setPdfPreviewUrl("");
+          setPdfPreviewError(error.message || "PDF 페이지 이미지를 렌더링하지 못했습니다.");
+        }
+      } finally {
+        if (!cancelled) setPdfPreviewLoading(false);
+      }
+    };
+
+    run();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [sourcePdfFile, selectedCandidate?.pageNo, pdfPreviewScale]);
+
+  const selectedCount = candidates.filter((item) => item.selected && !item.excluded).length;
+  const excludedCount = candidates.filter((item) => item.excluded || !item.selected).length;
+  const notReadyCount = candidates
+    .map((item) => normalizeCandidateQuestion(item, selectedDayWords, words, difficulty))
+    .filter((item) => item.selected && !item.excluded && !item.problemReady).length;
+
+  const currentSourceMeta = SOURCE_MODES.find((item) => item.id === sourceMode) || SOURCE_MODES[0];
+
+  const updateCandidate = (id, patch) => {
+    setCandidates((prev) => prev.map((item) => (item.id === id ? { ...item, ...patch } : item)));
+  };
+
+  const updateVisibleCandidateSelection = (checked) => {
+    const visibleIds = new Set(normalizedVisibleCandidates.map((item) => item.id));
+
+    setCandidates((prev) =>
+      prev.map((item) =>
+        visibleIds.has(item.id)
+          ? { ...item, selected: checked, excluded: false }
+          : item
+      )
+    );
+  };
+
+  const updateCandidateSourceExamName = (id, value) => {
+    updateCandidate(id, { sourceExamName: value });
+  };
+
+  const applyBulkSourceExamName = () => {
+    const value = String(bulkSourceExamName || "").trim();
+    if (!value) return;
+
+    setCandidates((prev) =>
+      prev.map((item) =>
+        item.selected && !item.excluded
+          ? { ...item, sourceExamName: value }
+          : item
+      )
+    );
+  };
+
+  const updateExportSetting = (key, value) => {
+    setExportSettings((prev) => {
+      if (key === "questionCountMode" && !["all", "custom"].includes(value)) {
+        return { ...prev, questionCountMode: value, questionCount: Number(value) || prev.questionCount };
+      }
+      return { ...prev, [key]: value };
+    });
+  };
+
+  const moveStep = (direction) => {
+    const currentIndex = STEPS.findIndex((item) => item.id === activeStep);
+    const nextIndex = clamp(currentIndex + direction, 0, STEPS.length - 1);
+    setActiveStep(STEPS[nextIndex].id);
+  };
+
+    const handleVocabularyUpload = async (file) => {
+    if (!file) return;
+
+    setErrorMessage("");
+    setVocabFile(file);
+
+    try {
+      const result = await readExcelVocabulary(file);
+      const storedExcelCandidates = createStoredExcelCandidatesFromWords({
+        words: result.words,
+        dayWords: result.words,
+        allWords: result.words,
+        difficulty,
+      });
+
+      setWords(result.words);
+      setVocabWorkbookInfo({
+        workbook: result.workbook,
+        sheetName: result.sheetName,
+      });
+      setCandidates(storedExcelCandidates);
+      setSelectedCandidateId(storedExcelCandidates[0]?.id || "");
+      setSelectedDayNos([1]);
+      setActiveStep("upload");
+
+      if (storedExcelCandidates.length) {
+        setProgressMessage(`엑셀 문제은행에서 저장된 문제 ${storedExcelCandidates.length}개를 불러왔습니다.`);
+        setTimeout(() => setProgressMessage(""), 2500);
+      }
+    } catch (error) {
+      setErrorMessage(error.message || "단어장 업로드 중 오류가 발생했습니다.");
+    }
+  };
+
+    const handleSourcePdfUpload = (file) => {
+    setProblemPdfFile(file);
+    setPages([]);
+    setCandidates((prev) => prev.filter((item) => item.sourceMode === "excel-bank"));
+    setSelectedCandidateId((prev) => prev || "");
+    setPdfPreviewUrl("");
+    setPdfPreviewError("");
+  };
+
+    const handleExtract = async () => {
+    if (!vocabFile || !words.length) {
+      setErrorMessage("엑셀 단어장을 먼저 업로드해주세요.");
+      setActiveStep("upload");
+      return;
+    }
+
+    if (!selectedRangeWords.length) {
+      setErrorMessage("선택한 DAY/범위에 해당하는 단어가 없습니다.");
+      setActiveStep("day");
+      return;
+    }
+
+    const storedCandidatesInRange = candidates.filter((item) => {
+      if (item.sourceMode !== "excel-bank") return false;
+      if (!selectedDayNos.includes(item.dayNo)) return false;
+
+      return selectedRangeWords.some((word) => {
+        return (
+          Number(word.no) === Number(item.no) &&
+          normalizeEnglishWord(word.en) === normalizeEnglishWord(item.word || item.answerWord)
+        );
+      });
+    });
+
+    const targetWordsForPdf = filterWordsWithoutStoredProblems(selectedRangeWords, candidates);
+
+    if (!targetWordsForPdf.length) {
+      setSelectedCandidateId(storedCandidatesInRange[0]?.id || "");
+      setActiveStep("review");
+      setProgressMessage(`엑셀 문제은행 저장값 ${storedCandidatesInRange.length}개를 우선 사용합니다. PDF/OCR 재추출 대상 단어가 없습니다.`);
+      setTimeout(() => setProgressMessage(""), 3000);
+      return;
+    }
+
+    if (!sourcePdfFile) {
+      setErrorMessage(sourceMode === "mvp" ? "MVP 단어장 PDF를 업로드해주세요." : "기출문제 PDF를 업로드해주세요.");
+      setActiveStep("upload");
+      return;
+    }
+
+    setLoading(true);
+    setErrorMessage("");
+    setProgressMessage("PDF 페이지와 OCR 보조 텍스트를 준비하는 중입니다...");
+
+    try {
+      let extractedPages = pages;
+
+      if (!extractedPages.length) {
+        extractedPages = await extractTextPagesFromPdf(
+          sourcePdfFile,
+          ({ pageNo, total, phase }) => {
+            const phaseLabel =
+              phase === "text"
+                ? "OCR 텍스트 레이어 보조 확인 중"
+                : phase === "done"
+                  ? "페이지 정보 확인 완료"
+                  : "PDF 페이지 확인 중";
+
+            setProgressMessage(`${currentSourceMeta.title} ${phaseLabel}... ${pageNo}/${total}페이지`);
+          },
+          {
+            targetWords: targetWordsForPdf,
+          }
+        );
+
+        setPages(extractedPages);
+      }
+
+      let visionCandidates = [];
+      let textCandidates = [];
+
+      if (extractionMode !== "ocr-only") {
+        const visionPages = findPagesForVision({
+          pages: extractedPages,
+          targetWords: targetWordsForPdf,
+          sourceMode,
+          maxPages: VISION_FALLBACK_MAX_PAGES,
+        });
+
+        setProgressMessage(`Vision API로 단어장 구조를 분석하는 중입니다... ${visionPages.length}페이지 / ${targetWordsForPdf.length}개 단어`);
+
+        visionCandidates = await extractCandidatesWithVisionApi({
+          sourcePdfFile,
+          sourceMode,
+          pages: visionPages,
+          words: targetWordsForPdf,
+          dayWords: selectedDayWords,
+          allWords: words,
+          pdfFileName: sourcePdfFile.name,
+          difficulty,
+          minConfidence,
+          onProgress: ({ pageNo, total, phase, index }) => {
+            const phaseLabel =
+              phase === "render"
+                ? "페이지 이미지 렌더링 중"
+                : phase === "vision"
+                  ? "서버 Vision API 분석 중"
+                  : phase === "done"
+                    ? "Vision 분석 완료"
+                    : "Vision 분석 준비 중";
+
+            setProgressMessage(`${currentSourceMeta.title} ${phaseLabel}... ${index || pageNo}/${total}페이지`);
+          },
+        });
+
+        setProgressMessage("MVP 영어 예문만 정제하는 중입니다...");
+        visionCandidates = visionCandidates
+          .map((candidate) => normalizeCandidateQuestion(candidate, selectedDayWords, words, difficulty))
+          .filter(Boolean);
+      }
+
+      const missingAfterVision = getMissingWords(targetWordsForPdf, visionCandidates);
+      const shouldUseOcrAssist =
+        extractionMode === "ocr-only" ||
+        (extractionMode === "vision-first-ocr-assist" && (!visionCandidates.length || missingAfterVision.length));
+
+      if (shouldUseOcrAssist) {
+        const ocrTargetWords =
+          extractionMode === "ocr-only"
+            ? targetWordsForPdf
+            : missingAfterVision.length
+              ? missingAfterVision
+              : targetWordsForPdf;
+
+        const ocrPages =
+          extractionMode === "ocr-only"
+            ? extractedPages
+            : findPagesForOcrAssist({
+                pages: extractedPages,
+                missingWords: ocrTargetWords,
+                sourceMode,
+              });
+
+        const pagesForExtract =
+          sourceMode === "mvp"
+            ? buildMvpExampleOnlyPages({ pages: ocrPages, words: ocrTargetWords })
+            : ocrPages;
+
+        setProgressMessage(
+          extractionMode === "ocr-only"
+            ? "OCR 텍스트 기반 후보를 찾는 중입니다..."
+            : `Vision 누락 단어를 OCR 보조 후보로 확인하는 중입니다... ${ocrTargetWords.length}개 단어`
+        );
+
+        textCandidates = extractCandidatesFromPages({
+          words: ocrTargetWords,
+          dayWords: selectedDayWords,
+          allWords: words,
+          pages: pagesForExtract,
+          pdfFileName: sourcePdfFile.name,
+          difficulty,
+          minConfidence,
+          maxCandidatesPerWord: sourceMode === "mvp" ? 2 : 3,
+          sourceMode,
+        });
+
+        textCandidates = textCandidates
+          .map((candidate) => normalizeCandidateQuestion(candidate, selectedDayWords, words, difficulty))
+          .filter(Boolean);
+      }
+
+      setProgressMessage("Vision 후보와 OCR 보조 후보를 병합하는 중입니다...");
+
+      const extractedCandidates =
+        extractionMode === "vision-only"
+          ? mergeAndDedupeCandidates([], visionCandidates)
+          : extractionMode === "ocr-only"
+            ? mergeAndDedupeCandidates(textCandidates, [])
+            : mergeAndDedupeCandidates(visionCandidates, textCandidates);
+
+      if (!extractedCandidates.length) {
+        throw new Error(
+          extractionMode === "vision-only"
+            ? "Vision API 분석 결과에서 엑셀에 저장되지 않은 단어의 문제 후보를 찾지 못했습니다. 서버 API 응답과 선택 범위를 확인해주세요."
+            : extractionMode === "ocr-only"
+              ? "OCR 텍스트 레이어에서 엑셀에 저장되지 않은 단어의 예문 후보를 찾지 못했습니다. OCR 품질과 단어 범위를 확인해주세요."
+              : "Vision API 우선 분석과 OCR 보조 분석을 모두 진행했지만 엑셀에 저장되지 않은 단어의 문제 후보를 찾지 못했습니다. 서버 API 응답, OCR 품질, 단어 범위를 확인해주세요."
+        );
+      }
+
+      setCandidates((prev) => {
+        const keepOthers = prev.filter((item) => {
+          if (item.sourceMode === "excel-bank") return true;
+
+          const sameDay = selectedDayNos.includes(item.dayNo);
+          const sameRange = targetWordsForPdf.some((word) => {
+            return (
+              Number(word.no) === Number(item.no) &&
+              normalizeEnglishWord(word.en) === normalizeEnglishWord(item.word || item.answerWord)
+            );
+          });
+          const sameSource = item.sourceMode === sourceMode;
+
+          return !(sameDay && sameRange && sameSource);
+        });
+
+        return [...keepOthers, ...extractedCandidates].sort((a, b) => a.no - b.no || a.pageNo - b.pageNo);
+      });
+
+      setSelectedCandidateId(storedCandidatesInRange[0]?.id || extractedCandidates[0]?.id || "");
+      setActiveStep("review");
+      setProgressMessage(
+        `추출 완료: 엑셀 저장값 ${storedCandidatesInRange.length}개 우선 사용 · 신규 추출 ${extractedCandidates.length}개 · Vision ${visionCandidates.length}개 · OCR 보조 ${textCandidates.length}개`
+      );
+    } catch (error) {
+      setErrorMessage(error.message || "문맥 추출 중 오류가 발생했습니다.");
+    } finally {
+      setLoading(false);
+      setTimeout(() => setProgressMessage(""), 3500);
+    }
+  };
+
+  const handleSaveExcel = () => {
+    try {
+      saveCandidatesToExcel({
+        candidates,
+        vocabWorkbook: vocabWorkbookInfo?.workbook,
+        vocabSheetName: vocabWorkbookInfo?.sheetName,
+        vocabFile,
+        words,
+        dayWords: selectedDayWords,
+        allWords: words,
+        difficulty,
+      });
+    } catch (error) {
+      setErrorMessage(error.message || "엑셀 저장 중 오류가 발생했습니다.");
+    }
+  };
+
+  const handleExportPdf = async (type) => {
+    setPdfExporting(type);
+    setErrorMessage("");
+    setProgressMessage(type === "answer" ? "정답지 인쇄 화면을 준비하는 중입니다..." : "문제지 인쇄 화면을 준비하는 중입니다...");
+
+    try {
+      await exportCandidatesPdf({
+        candidates: printableCandidates,
+        type,
+        settings: exportSettings,
+        meta: {
+          dayLabel: selectedDayLabel,
+          count: printableCandidates.length,
+          sourceLabel: exportSettings.testSourceLabel || "",
+        },
+      });
+
+      setProgressMessage(type === "answer" ? "정답지 인쇄 화면 준비 완료" : "문제지 인쇄 화면 준비 완료");
+    } catch (error) {
+      setErrorMessage(error.message || "PDF 생성 중 오류가 발생했습니다.");
+    } finally {
+      setPdfExporting("");
+      setTimeout(() => setProgressMessage(""), 2200);
+    }
+  };
+
+  const handleDownloadTxt = () => {
+    try {
+      downloadCandidatesAsTxt(candidates, selectedDayWords, words, difficulty);
+    } catch (error) {
+      setErrorMessage(error.message || "TXT 저장 중 오류가 발생했습니다.");
+    }
+  };
+
+  const applyEditingCandidate = () => {
+    if (!editingCandidate?.id) return;
+
+    const normalized = normalizeCandidateQuestion(editingCandidate, selectedDayWords, words, difficulty);
+
+    updateCandidate(editingCandidate.id, {
+      contextText: normalized.contextText,
+      translation: editingCandidate.translation || "",
+      blankContext: normalized.blankContext,
+      blankQuestion: normalized.blankQuestion,
+      options: normalized.options,
+      answerIndex: normalized.answerIndex,
+      memo: editingCandidate.memo,
+      problemReady: normalized.problemReady,
+    });
+
+    setEditingCandidate(null);
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900">
+      <header className="sticky top-0 z-20 border-b border-slate-200 bg-white/90 backdrop-blur">
+        <div className="flex h-16 items-center justify-between px-6">
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-600 text-white">
+              <Search className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-xl font-black">기출문맥 추출기</h1>
+              <p className="text-xs font-semibold text-slate-500">별도 프로그램 · 엑셀 D~L열 연결 · {currentSourceMeta.badge}</p>
+            </div>
+            <span className="rounded-full bg-blue-50 px-2.5 py-1 text-xs font-black text-blue-700">Beta</span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-bold text-slate-700">
+              <HelpCircle className="h-4 w-4" />
+              사용 방법
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <main className="grid grid-cols-[250px_1fr]">
+        <aside className="min-h-[calc(100vh-64px)] border-r border-slate-200 bg-white p-4">
+          <nav className="space-y-2">
+            {STEPS.map((step) => {
+              const Icon = step.icon;
+              const active = activeStep === step.id;
+
+              return (
+                <button
+                  key={step.id}
+                  type="button"
+                  onClick={() => setActiveStep(step.id)}
+                  className={cx(
+                    "flex w-full items-center gap-3 rounded-xl px-4 py-3 text-left text-sm font-extrabold transition",
+                    active ? "bg-blue-50 text-blue-700 ring-1 ring-blue-100" : "text-slate-600 hover:bg-slate-50"
+                  )}
+                >
+                  <Icon className="h-5 w-5" />
+                  {step.label}
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="mt-8 rounded-2xl border border-blue-100 bg-blue-50 p-4 text-sm">
+            <p className="font-black text-blue-700">DAY 기준</p>
+            <p className="mt-2 leading-6 text-slate-700">
+              DAY 1 = 1~50<br />
+              DAY 2 = 51~100<br />
+              DAY 3 = 101~150
+            </p>
+            <p className="mt-3 text-xs font-semibold text-slate-500">현재 단어 프로그램과 동일하게 50개 단어 = 1 DAY 기준입니다.</p>
+          </div>
+
+          <div className="mt-4 rounded-2xl border border-slate-200 bg-white p-4 text-xs font-bold text-slate-600">
+            <p className="font-black text-slate-900">현재 상태</p>
+            <p className="mt-2">단어: {words.length.toLocaleString()}개</p>
+            <p>후보: {candidates.length.toLocaleString()}개</p>
+            <p>사용: {selectedCount.toLocaleString()}개</p>
+            <p>문제화 가능: {printableCandidates.length.toLocaleString()}개</p>
+          </div>
+        </aside>
+
+        <section className="p-6">
+          <div className="mb-6 flex items-center justify-between">
+            <div>
+              <h2 className="text-3xl font-black">{STEPS.find((item) => item.id === activeStep)?.label || "기출문맥 추출기"}</h2>
+              <p className="mt-1 text-sm font-semibold text-slate-500">
+                MVP 단어장 PDF와 기출문제 PDF를 구분하여 문맥 후보를 만들고, 사용 후보만 문제지/정답지로 출력합니다.
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => moveStep(-1)}
+                className="flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-bold text-slate-700"
+              >
+                <ChevronLeft className="h-4 w-4" />
+                이전
+              </button>
+              <button
+                type="button"
+                onClick={() => moveStep(1)}
+                className="flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-bold text-slate-700"
+              >
+                다음
+                <ChevronRight className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPages([]);
+                  setCandidates([]);
+                  setSelectedCandidateId("");
+                  setProgressMessage("초기화 완료");
+                  setTimeout(() => setProgressMessage(""), 1800);
+                }}
+                className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-bold text-slate-700"
+              >
+                <RefreshCw className="h-4 w-4" />
+                결과 초기화
+              </button>
+            </div>
+          </div>
+
+          {(errorMessage || progressMessage) && (
+            <div
+              className={cx(
+                "mb-4 rounded-xl border px-4 py-3 text-sm font-bold",
+                errorMessage ? "border-red-200 bg-red-50 text-red-700" : "border-blue-200 bg-blue-50 text-blue-700"
+              )}
+            >
+              {errorMessage || progressMessage}
+            </div>
+          )}
+
+          {activeStep === "upload" && (
+            <UploadStep
+              sourceMode={sourceMode}
+              setSourceMode={(value) => {
+                setSourceMode(value);
+                setPages([]);
+                setCandidates((prev) => prev.filter((item) => item.sourceMode === "excel-bank"));
+                setSelectedCandidateId("");
+                setProblemPdfFile(null);
+                setPdfPreviewUrl("");
+                setPdfPreviewError("");
+              }}
+              sourceModes={SOURCE_MODES}
+              vocabFile={vocabFile}
+              problemPdfFile={problemPdfFile}
+              answerPdfFile={answerPdfFile}
+              words={words}
+              handleVocabularyUpload={handleVocabularyUpload}
+              handleSourcePdfUpload={handleSourcePdfUpload}
+              setAnswerPdfFile={setAnswerPdfFile}
+            />
+          )}
+
+          {activeStep === "day" && (
+            <DayStep
+              dayOptions={dayOptions}
+              selectedDayNos={selectedDayNos}
+              setSelectedDayNos={setSelectedDayNos}
+              selectedDayInfos={selectedDayInfos}
+              selectedDayLabel={selectedDayLabel}
+              selectedRangeWords={selectedRangeWords}
+              rangeMode={rangeMode}
+              setRangeMode={setRangeMode}
+              difficulty={difficulty}
+              setDifficulty={setDifficulty}
+              minConfidence={minConfidence}
+              setMinConfidence={setMinConfidence}
+            />
+          )}
+
+          {activeStep === "extract" && (
+            <ExtractStep
+              sourceMode={sourceMode}
+              currentSourceMeta={currentSourceMeta}
+              vocabFile={vocabFile}
+              problemPdfFile={problemPdfFile}
+              selectedRangeWords={selectedRangeWords}
+              selectedDayLabel={selectedDayLabel}
+              difficulty={difficulty}
+              minConfidence={minConfidence}
+              extractionMode={extractionMode}
+              setExtractionMode={setExtractionMode}
+              loading={loading}
+              handleExtract={handleExtract}
+            />
+          )}
+
+          {activeStep === "review" && (
+            <ReviewStep
+              candidates={candidates}
+              visibleCandidates={normalizedVisibleCandidates}
+              selectedCandidate={selectedCandidate}
+              selectedCandidateId={selectedCandidateId}
+              setSelectedCandidateId={setSelectedCandidateId}
+              selectedCount={selectedCount}
+              excludedCount={excludedCount}
+              notReadyCount={notReadyCount}
+              updateCandidate={updateCandidate}
+              updateVisibleCandidateSelection={updateVisibleCandidateSelection}
+              setEditingCandidate={setEditingCandidate}
+              pdfPreviewUrl={pdfPreviewUrl}
+              pdfPreviewLoading={pdfPreviewLoading}
+              pdfPreviewError={pdfPreviewError}
+              pdfPreviewScale={pdfPreviewScale}
+              pdfPreviewObjectUrl={pdfPreviewObjectUrl}
+              setPdfPreviewScale={setPdfPreviewScale}
+              handleSaveExcel={handleSaveExcel}
+              handleExportPdf={handleExportPdf}
+              handleDownloadTxt={handleDownloadTxt}
+              pdfExporting={pdfExporting}
+            />
+          )}
+
+          {activeStep === "generate" && (
+            <GenerateStep
+              settings={exportSettings}
+              updateSetting={updateExportSetting}
+              printableCandidates={printableCandidates}
+              allPrintableCount={allPrintableCandidates.length}
+              selectedDayLabel={selectedDayLabel}
+              currentSourceMeta={currentSourceMeta}
+              handleExportPdf={handleExportPdf}
+              pdfExporting={pdfExporting}
+              updateCandidateSourceExamName={updateCandidateSourceExamName}
+              bulkSourceExamName={bulkSourceExamName}
+              setBulkSourceExamName={setBulkSourceExamName}
+              applyBulkSourceExamName={applyBulkSourceExamName}
+            />
+          )}
+
+          {activeStep === "export" && (
+            <ExportStep
+              selectedCount={selectedCount}
+              printableCount={printableCandidates.length}
+              notReadyCount={notReadyCount}
+              handleSaveExcel={handleSaveExcel}
+              handleExportPdf={handleExportPdf}
+              handleDownloadTxt={handleDownloadTxt}
+              pdfExporting={pdfExporting}
+            />
+          )}
+        </section>
+      </main>
+
+      {editingCandidate && (
+        <EditCandidateModal
+          candidate={editingCandidate}
+          setCandidate={setEditingCandidate}
+          onClose={() => setEditingCandidate(null)}
+          onApply={applyEditingCandidate}
+        />
+      )}
+    </div>
+  );
+}
+
+function UploadStep({
+  sourceMode,
+  setSourceMode,
+  sourceModes,
+  vocabFile,
+  problemPdfFile,
+  answerPdfFile,
+  words,
+  handleVocabularyUpload,
+  handleSourcePdfUpload,
+  setAnswerPdfFile,
+}) {
+  return (
+    <div className="space-y-6">
+      <div className="grid grid-cols-2 gap-4">
+        {sourceModes.map((mode) => {
+          const active = sourceMode === mode.id;
+
+          return (
+            <button
+              key={mode.id}
+              type="button"
+              onClick={() => setSourceMode(mode.id)}
+              className={cx(
+                "rounded-2xl border p-5 text-left transition",
+                active ? "border-blue-500 bg-blue-50 ring-2 ring-blue-100" : "border-slate-200 bg-white hover:bg-slate-50"
+              )}
+            >
+              <div className="flex items-center justify-between">
+                <p className="text-xl font-black">{mode.title}</p>
+                <span className={cx("rounded-full px-3 py-1 text-xs font-black", active ? "bg-blue-600 text-white" : "bg-slate-100 text-slate-600")}>
+                  {mode.badge}
+                </span>
+              </div>
+              <p className="mt-3 text-sm font-semibold leading-6 text-slate-600">{mode.desc}</p>
+            </button>
+          );
+        })}
+      </div>
+
+      <div className="grid grid-cols-3 gap-4">
+        <UploadCard
+          title="1. 엑셀 단어장 업로드"
+          file={vocabFile}
+          accept=".xlsx,.xls,.csv"
+          icon={<FileSpreadsheet className="h-8 w-8 text-green-600" />}
+          helper={words.length ? `${words.length.toLocaleString()}개 단어 인식` : "A열 번호 / B열 단어 / C열 뜻 기준"}
+          onChange={handleVocabularyUpload}
+        />
+
+        <UploadCard
+          title={sourceMode === "mvp" ? "2. MVP 단어장 PDF 업로드" : "2. 기출문제 PDF 업로드"}
+          file={problemPdfFile}
+          accept=".pdf"
+          icon={<FileText className="h-8 w-8 text-red-600" />}
+          helper={sourceMode === "mvp" ? "MVP PDF도 기출 PDF와 동일하게 서버 Vision API 흐름으로 처리합니다." : "기출 PDF도 서버 Vision API 흐름으로 처리합니다."}
+          onChange={handleSourcePdfUpload}
+        />
+
+        <UploadCard
+          title="3. 해설편 PDF 업로드"
+          file={answerPdfFile}
+          accept=".pdf"
+          icon={<FileText className="h-8 w-8 text-blue-600" />}
+          helper="선택 사항 · 1차 버전에서는 보관만 합니다."
+          onChange={setAnswerPdfFile}
+        />
+      </div>
+
+      {sourceMode === "mvp" && (
+        <div className="rounded-2xl border border-amber-200 bg-amber-50 p-5">
+          <p className="font-black text-amber-800">MVP PDF 모드 안내</p>
+          <p className="mt-2 text-sm font-semibold leading-6 text-amber-900">
+            MVP PDF도 기출문제 PDF와 동일하게 서버 Vision API 기준으로 처리합니다.
+            React에서 PDF 페이지를 이미지로 렌더링한 뒤 서버 API로 보내고, 서버에서 Vision 분석 결과를 JSON으로 반환받습니다.
+            MVP/기출 구분으로 추출을 막지 않으며, 차이는 Vision 프롬프트와 출처 표시 정도만 유지합니다.
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function DayStep({
+  dayOptions,
+  selectedDayNos,
+  setSelectedDayNos,
+  selectedDayInfos,
+  selectedDayLabel,
+  selectedRangeWords,
+  rangeMode,
+  setRangeMode,
+  difficulty,
+  setDifficulty,
+  minConfidence,
+  setMinConfidence,
+}) {
+  const toggleDay = (dayNo) => {
+    setSelectedDayNos((prev) => {
+      const current = Array.isArray(prev) ? prev : [];
+      if (current.includes(dayNo)) {
+        const next = current.filter((item) => item !== dayNo);
+        return next.length ? next : [dayNo];
+      }
+      return [...current, dayNo].sort((a, b) => a - b);
+    });
+  };
+
+  return (
+    <div className="grid grid-cols-[1fr_1.2fr] gap-4">
+      <div className="rounded-2xl border border-blue-100 bg-blue-50 p-5">
+        <p className="text-lg font-black text-slate-900">DAY 규칙 안내</p>
+        <p className="mt-3 text-lg font-black text-blue-700">DAY 1 = 1~50, DAY 2 = 51~100, DAY 3 = 101~150 ...</p>
+        <p className="mt-3 text-sm font-semibold leading-6 text-slate-600">
+          여러 DAY를 동시에 선택할 수 있습니다. 범위는 선택된 각 DAY마다 동일하게 적용됩니다.
+        </p>
+        <div className="mt-4 rounded-xl bg-white/80 p-4 text-sm font-bold text-slate-700">
+          현재 선택: {selectedDayLabel}<br />
+          선택 DAY 수: {selectedDayInfos.length.toLocaleString()}개<br />
+          추출 대상 단어: {selectedRangeWords.length.toLocaleString()}개
+        </div>
+      </div>
+
+      <div className="rounded-2xl border border-slate-200 bg-white p-5">
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <p className="font-black text-slate-900">DAY 다중 선택</p>
+          <button
+            type="button"
+            onClick={() => setSelectedDayNos(dayOptions.map((day) => day.dayNo))}
+            className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-black text-slate-700 hover:bg-slate-50"
+          >
+            전체 선택
+          </button>
+        </div>
+
+        <div className="flex max-h-[250px] flex-wrap gap-2 overflow-auto">
+          {dayOptions.map((day) => {
+            const active = selectedDayNos.includes(day.dayNo);
+            return (
+              <button
+                key={day.dayNo}
+                type="button"
+                onClick={() => toggleDay(day.dayNo)}
+                className={cx(
+                  "rounded-xl border px-4 py-3 text-sm font-black",
+                  active
+                    ? "border-blue-600 bg-blue-600 text-white"
+                    : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                )}
+              >
+                <span className="block">DAY {day.dayNo}</span>
+                <span className="text-xs opacity-80">{day.startNo} ~ {day.endNo}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="mt-4 grid grid-cols-3 gap-3">
+          <SelectField label="범위" value={rangeMode} onChange={setRangeMode}>
+            <option value="1-10">각 DAY 1~10번 단어</option>
+            <option value="1-20">각 DAY 1~20번 단어</option>
+            <option value="1-30">각 DAY 1~30번 단어</option>
+            <option value="1-50">각 DAY 1~50번 단어</option>
+            <option value="all">선택 DAY 전체</option>
+          </SelectField>
+
+          <SelectField label="보기 난이도" value={difficulty} onChange={setDifficulty}>
+            <option value="easy">쉬움</option>
+            <option value="normal">보통</option>
+            <option value="hard">어려움</option>
+            <option value="extreme">최고난도</option>
+          </SelectField>
+
+          <SelectField label="최소 인식 기준" value={minConfidence} onChange={setMinConfidence}>
+            <option value="주의">주의 이상</option>
+            <option value="중">중 이상</option>
+            <option value="상">상 이상</option>
+            <option value="최상">최상만</option>
+          </SelectField>
+        </div>
+
+        {minConfidence === "최상" ? (
+          <div className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-xs font-bold leading-5 text-emerald-700">
+            최상 기준은 인식이 매우 확실한 후보만 남기므로, 추출되는 문제가 적을 수 있습니다.
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+function ExtractStep({
+  sourceMode,
+  currentSourceMeta,
+  vocabFile,
+  problemPdfFile,
+  selectedRangeWords,
+  selectedDayLabel,
+  difficulty,
+  minConfidence,
+  extractionMode,
+  setExtractionMode,
+  loading,
+  handleExtract,
+}) {
+  const selectedExtractionMode = EXTRACTION_MODES.find((item) => item.id === extractionMode) || EXTRACTION_MODES[0];
+
+  return (
+    <div className="grid grid-cols-[1.1fr_0.9fr] gap-4">
+      <div className="rounded-2xl border border-slate-200 bg-white p-6">
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <p className="text-sm font-black text-blue-700">{currentSourceMeta.badge}</p>
+            <h3 className="mt-1 text-2xl font-black">{currentSourceMeta.title} 추출</h3>
+            <p className="mt-2 text-sm font-semibold leading-6 text-slate-600">{currentSourceMeta.desc}</p>
+          </div>
+          <Search className="h-8 w-8 text-blue-600" />
+        </div>
+
+        <div className="mt-6 grid grid-cols-2 gap-3 text-sm font-bold">
+          <InfoCard label="엑셀 단어장" value={vocabFile?.name || "미업로드"} />
+          <InfoCard label={sourceMode === "mvp" ? "MVP PDF" : "기출문제 PDF"} value={problemPdfFile?.name || "미업로드"} />
+          <InfoCard label="선택 DAY" value={selectedDayLabel} />
+          <InfoCard label="추출 대상" value={`${selectedRangeWords.length.toLocaleString()}개 단어`} />
+          <InfoCard label="보기 난이도" value={difficulty} />
+          <InfoCard label="최소 기준" value={minConfidence} />
+        </div>
+
+        <div className="mt-5 rounded-2xl border border-blue-100 bg-blue-50 p-4">
+          <SelectField label="추출 방식" value={extractionMode} onChange={setExtractionMode}>
+            {EXTRACTION_MODES.map((mode) => (
+              <option key={mode.id} value={mode.id}>
+                {mode.title}
+              </option>
+            ))}
+          </SelectField>
+          <p className="mt-2 text-xs font-bold leading-5 text-blue-700">
+            {selectedExtractionMode.desc}
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={handleExtract}
+          disabled={loading}
+          className="mt-6 flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-5 py-3 text-base font-black text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-blue-300"
+        >
+          {loading ? <Loader2 className="h-5 w-5 animate-spin" /> : <Play className="h-5 w-5" />}
+          {currentSourceMeta.title} 문맥 추출 시작
+        </button>
+      </div>
+
+      <div className="rounded-2xl border border-slate-200 bg-white p-6">
+        <p className="text-lg font-black">추출 방식 안내</p>
+        <ul className="mt-4 space-y-3 text-sm font-semibold leading-6 text-slate-600">
+          <li>· 기본값은 Vision API 우선 + OCR 보조입니다.</li>
+          <li>· MVP PDF는 단어장 구조를 Vision API로 먼저 분석합니다.</li>
+          <li>· OCR 텍스트 레이어는 페이지 탐색/누락 보완/백업 용도로만 사용합니다.</li>
+          <li>· MVP 모드에서는 뜻/해석/발음기호/파생어가 아닌 영어 예문 한 문장만 문제화합니다.</li>
+          <li>· OCR 깨짐 문자가 섞인 텍스트는 문제 본문으로 사용하지 않습니다.</li>
+          <li>· 선택한 여러 DAY와 범위에 해당하는 단어만 검색합니다.</li>
+        </ul>
+      </div>
+    </div>
+  );
+}
+function ReviewStep({
+  candidates,
+  visibleCandidates,
+  selectedCandidate,
+  selectedCandidateId,
+  setSelectedCandidateId,
+  selectedCount,
+  excludedCount,
+  notReadyCount,
+  updateCandidate,
+  updateVisibleCandidateSelection,
+  setEditingCandidate,
+  pdfPreviewUrl,
+  pdfPreviewLoading,
+  pdfPreviewError,
+  pdfPreviewScale,
+  pdfPreviewObjectUrl,
+  setPdfPreviewScale,
+  handleSaveExcel,
+  handleExportPdf,
+  handleDownloadTxt,
+  pdfExporting,
+}) {
+  return (
+    <div className="grid grid-cols-[340px_1fr] gap-4">
+      <div className="rounded-2xl border border-slate-200 bg-white">
+        <div className="border-b border-slate-200 p-4">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <p className="font-black">후보 목록 ({visibleCandidates.length}개)</p>
+              <p className="mt-1 text-xs font-semibold text-slate-500">
+                전체 {candidates.length}개 · 사용 {selectedCount}개 · 제외 {excludedCount}개 · 문제화 불가 {notReadyCount}개
+              </p>
+            </div>
+            <Filter className="h-5 w-5 shrink-0 text-slate-400" />
+          </div>
+
+          <div className="mt-3 grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => updateVisibleCandidateSelection(true)}
+              disabled={!visibleCandidates.length}
+              className="rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-xs font-black text-blue-700 hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              전체 체크
+            </button>
+            <button
+              type="button"
+              onClick={() => updateVisibleCandidateSelection(false)}
+              disabled={!visibleCandidates.length}
+              className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-black text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              전체 체크 해제
+            </button>
+          </div>
+        </div>
+
+        <div className="max-h-[720px] overflow-auto p-3">
+          {!visibleCandidates.length ? (
+            <div className="rounded-xl border border-dashed border-slate-300 p-6 text-center text-sm font-semibold text-slate-500">
+              아직 추출된 후보가 없습니다.
+            </div>
+          ) : (
+            visibleCandidates.map((candidate) => (
+              <div
+                key={candidate.id}
+                className={cx(
+                  "mb-3 rounded-xl border p-4 text-left transition",
+                  selectedCandidateId === candidate.id
+                    ? "border-blue-500 bg-blue-50"
+                    : "border-slate-200 bg-white hover:bg-slate-50",
+                  candidate.excluded || !candidate.selected ? "opacity-55" : ""
+                )}
+              >
+                <div className="flex items-start gap-3">
+                  <input
+                    type="checkbox"
+                    checked={candidate.selected && !candidate.excluded}
+                    onChange={(event) => updateCandidate(candidate.id, { selected: event.target.checked, excluded: false })}
+                    className="mt-1 h-4 w-4"
+                  />
+                  <button type="button" onClick={() => setSelectedCandidateId(candidate.id)} className="min-w-0 flex-1 text-left">
+                    <div>
+                      <p className="text-lg font-black text-blue-700">{candidate.word}</p>
+                      <p className="mt-1 text-xs font-bold text-slate-500">
+                        DAY {candidate.dayNo} · {candidate.sourceType || candidate.sourceLabel} · P.{candidate.pageNo}
+                      </p>
+                    </div>
+                  </button>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+
+      <div className="rounded-2xl border border-slate-200 bg-white p-6">
+        {!selectedCandidate ? (
+          <div className="flex min-h-[520px] items-center justify-center rounded-2xl border border-dashed border-slate-300 text-sm font-bold text-slate-500">
+            후보를 선택하면 원문 문맥과 빈칸 문제 미리보기가 표시됩니다.
+          </div>
+        ) : (
+          <>
+            <div className="flex items-start justify-between gap-4">
+              <div>
+                <p className="text-sm font-black text-blue-700">DAY {selectedCandidate.dayNo}</p>
+                <h3 className="mt-1 text-3xl font-black">
+                  {selectedCandidate.word}
+                  <span className="mx-3 text-slate-300">/</span>
+                  <span className="text-lg text-slate-700">{selectedCandidate.meaning}</span>
+                </h3>
+                <p className="mt-2 text-sm font-bold text-slate-500">
+                  출처: {selectedCandidate.sourceType || selectedCandidate.sourceLabel} / PDF p.{selectedCandidate.pageNo}
+                </p>
+              </div>
+              <span
+                className={cx(
+                  "rounded-full px-3 py-1.5 text-sm font-black",
+                  selectedCandidate.problemReady ? "bg-green-50 text-green-700" : "bg-red-50 text-red-700"
+                )}
+              >
+                {selectedCandidate.problemReady ? `문제화 가능 · ${selectedCandidate.confidence}` : "문제화 불가"}
+              </span>
+            </div>
+
+            <PreviewBlock title="원문 문맥" text={selectedCandidate.contextText} highlightWord={selectedCandidate.word} />
+
+            {selectedCandidate.translation ? (
+              <div className="mt-4 rounded-2xl border border-green-100 bg-green-50 p-4">
+                <p className="font-black text-green-700">해석</p>
+                <p className="mt-2 text-sm font-semibold leading-6 text-slate-700">{selectedCandidate.translation}</p>
+              </div>
+            ) : null}
+
+            <QuestionPreview candidate={selectedCandidate} />
+
+            <PdfPagePreview
+              pageNo={selectedCandidate.pageNo}
+              imageUrl={pdfPreviewUrl}
+              loading={pdfPreviewLoading}
+              error={pdfPreviewError}
+              scale={pdfPreviewScale}
+              pdfFileUrl={pdfPreviewObjectUrl}
+              highlightBoxes={selectedCandidate.highlightBoxes || []}
+              onZoomIn={() => setPdfPreviewScale((prev) => Math.min(2.2, Number((prev + 0.2).toFixed(2))))}
+              onZoomOut={() => setPdfPreviewScale((prev) => Math.max(0.8, Number((prev - 0.2).toFixed(2))))}
+            />
+
+            <div className="mt-5 grid grid-cols-3 gap-3">
+              <button
+                type="button"
+                onClick={() => updateCandidate(selectedCandidate.id, { selected: true, excluded: false })}
+                className="flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-3 font-black text-white hover:bg-blue-700"
+              >
+                <Check className="h-5 w-5" />
+                사용하기
+              </button>
+              <button
+                type="button"
+                onClick={() => updateCandidate(selectedCandidate.id, { selected: false, excluded: true })}
+                className="flex items-center justify-center gap-2 rounded-xl border border-red-200 bg-white px-4 py-3 font-black text-red-600 hover:bg-red-50"
+              >
+                <Trash2 className="h-5 w-5" />
+                제외하기
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditingCandidate({ ...selectedCandidate })}
+                className="flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-3 font-black text-slate-700 hover:bg-slate-50"
+              >
+                <Pencil className="h-5 w-5" />
+                직접 수정
+              </button>
+            </div>
+
+            <div className="mt-5 grid grid-cols-4 gap-3">
+              <button
+                type="button"
+                onClick={handleSaveExcel}
+                className="flex items-center justify-center gap-2 rounded-xl border border-green-200 bg-green-50 px-3 py-3 text-sm font-black text-green-700 hover:bg-green-100"
+              >
+                <FileSpreadsheet className="h-5 w-5" />
+                엑셀 저장
+              </button>
+              <button
+                type="button"
+                onClick={() => handleExportPdf("question")}
+                disabled={Boolean(pdfExporting)}
+                className="flex items-center justify-center gap-2 rounded-xl border border-blue-200 bg-blue-50 px-3 py-3 text-sm font-black text-blue-700 hover:bg-blue-100 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {pdfExporting === "question" ? <Loader2 className="h-5 w-5 animate-spin" /> : <FileText className="h-5 w-5" />}
+                문제지 인쇄
+              </button>
+              <button
+                type="button"
+                onClick={() => handleExportPdf("answer")}
+                disabled={Boolean(pdfExporting)}
+                className="flex items-center justify-center gap-2 rounded-xl border border-purple-200 bg-purple-50 px-3 py-3 text-sm font-black text-purple-700 hover:bg-purple-100 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {pdfExporting === "answer" ? <Loader2 className="h-5 w-5 animate-spin" /> : <Printer className="h-5 w-5" />}
+                정답지 인쇄
+              </button>
+              <button
+                type="button"
+                onClick={handleDownloadTxt}
+                className="flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-3 text-sm font-black text-slate-700 hover:bg-slate-50"
+              >
+                <Download className="h-5 w-5" />
+                TXT
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function GenerateStep({
+  settings,
+  updateSetting,
+  printableCandidates,
+  allPrintableCount,
+  selectedDayLabel,
+  currentSourceMeta,
+  handleExportPdf,
+  pdfExporting,
+  updateCandidateSourceExamName,
+  bulkSourceExamName,
+  setBulkSourceExamName,
+  applyBulkSourceExamName,
+}) {
+  const limitedMessage = settings.questionCountMode !== "all" && printableCandidates.length < allPrintableCount
+    ? `${allPrintableCount.toLocaleString()}개 중 ${printableCandidates.length.toLocaleString()}개만 생성됩니다.`
+    : allPrintableCount < (Number(settings.questionCount) || 0) && settings.questionCountMode !== "all"
+      ? "선택된 문제화 가능 후보가 설정한 문제 수보다 적어 가능한 문제 수만 생성됩니다."
+      : "";
+
+  return (
+    <div className="grid grid-cols-[420px_1fr] gap-4">
+      <div className="rounded-2xl border border-slate-200 bg-white p-5">
+        <div className="mb-4 flex items-center gap-2">
+          <Settings className="h-5 w-5 text-blue-600" />
+          <p className="text-lg font-black">문제지/정답지 출력 설정</p>
+        </div>
+
+        <div className="mb-4 rounded-2xl border border-blue-100 bg-blue-50 p-3">
+          <p className="text-sm font-black text-blue-800">출제 학교/시험명 일괄 적용</p>
+          <div className="mt-2 grid grid-cols-[1fr_auto] gap-2">
+            <input
+              type="text"
+              value={bulkSourceExamName}
+              onChange={(event) => setBulkSourceExamName(event.target.value)}
+              placeholder="예: 2024학년도 한양대"
+              className="rounded-xl border border-blue-100 bg-white px-3 py-2 text-sm font-bold outline-none focus:border-blue-400"
+            />
+            <button
+              type="button"
+              onClick={applyBulkSourceExamName}
+              className="rounded-xl bg-blue-600 px-4 py-2 text-sm font-black text-white hover:bg-blue-700"
+            >
+              전체 적용
+            </button>
+          </div>
+          <p className="mt-2 text-xs font-bold leading-5 text-blue-700">
+            문제지에는 자동 축약 표기, 정답지에는 입력한 전체 문구가 표시됩니다.
+          </p>
+        </div>
+
+        <div className="space-y-4">
+          <TextInput label="문제지 제목" value={settings.title} onChange={(value) => updateSetting("title", value)} />
+          <TextInput label="문제지 상단 표시명" value={settings.testSourceLabel} onChange={(value) => updateSetting("testSourceLabel", value)} placeholder="예: 국민대 기출 / MVP 예문" />
+          <TextInput label="지시문" value={settings.subTitle} onChange={(value) => updateSetting("subTitle", value)} />
+          <TextInput label="정답지 제목" value={settings.answerTitle} onChange={(value) => updateSetting("answerTitle", value)} />
+
+          <div className="grid grid-cols-2 gap-3">
+            <SelectField label="생성할 문제 수" value={settings.questionCountMode} onChange={(value) => updateSetting("questionCountMode", value)}>
+              <option value="all">선택 후보 전체</option>
+              <option value="5">5문제</option>
+              <option value="10">10문제</option>
+              <option value="15">15문제</option>
+              <option value="20">20문제</option>
+              <option value="30">30문제</option>
+              <option value="custom">직접 입력</option>
+            </SelectField>
+            <NumberInput
+              label="직접 입력 문제 수"
+              value={settings.questionCount}
+              min={1}
+              max={200}
+              step={1}
+              onChange={(value) => updateSetting("questionCount", value)}
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <SelectField label="레이아웃" value={settings.layoutMode} onChange={(value) => updateSetting("layoutMode", value)}>
+              <option value="one">1단</option>
+              <option value="two">2단</option>
+            </SelectField>
+            <NumberInput label="문맥 표시 길이" value={settings.contextMaxLength} min={120} max={2000} step={50} onChange={(value) => updateSetting("contextMaxLength", value)} />
+          </div>
+
+          <div className="grid grid-cols-3 gap-3">
+            <NumberInput label="문제 글자" value={settings.questionFontSize} min={8} max={18} step={0.5} onChange={(value) => updateSetting("questionFontSize", value)} />
+            <NumberInput label="문제 줄간격" value={settings.questionLineHeight} min={1.1} max={2.4} step={0.05} onChange={(value) => updateSetting("questionLineHeight", value)} />
+            <NumberInput label="문항 간격" value={settings.questionItemGap} min={0} max={45} step={1} onChange={(value) => updateSetting("questionItemGap", value)} />
+          </div>
+
+          <div className="grid grid-cols-3 gap-3">
+            <NumberInput label="정답 글자" value={settings.answerFontSize} min={8} max={18} step={0.5} onChange={(value) => updateSetting("answerFontSize", value)} />
+            <NumberInput label="정답 줄간격" value={settings.answerLineHeight} min={1.1} max={2.4} step={0.05} onChange={(value) => updateSetting("answerLineHeight", value)} />
+            <NumberInput label="정답 간격" value={settings.answerItemGap} min={0} max={35} step={1} onChange={(value) => updateSetting("answerItemGap", value)} />
+          </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <CheckToggle label="날짜 표시" checked={settings.showDate} onChange={(value) => updateSetting("showDate", value)} />
+            <CheckToggle label="DAY 표시" checked={settings.showDay} onChange={(value) => updateSetting("showDay", value)} />
+            <CheckToggle label="문제 수 표시" checked={settings.showQuestionCount} onChange={(value) => updateSetting("showQuestionCount", value)} />
+            <CheckToggle label="문제지 상단 표시명" checked={settings.showQuestionSourceLabel} onChange={(value) => updateSetting("showQuestionSourceLabel", value)} />
+            <CheckToggle label="정답지 출처 표시" checked={settings.showAnswerSource} onChange={(value) => updateSetting("showAnswerSource", value)} />
+            <CheckToggle label="정답지 페이지 표시" checked={settings.showAnswerPageNo} onChange={(value) => updateSetting("showAnswerPageNo", value)} />
+            <CheckToggle label="해석 표시" checked={settings.showTranslation} onChange={(value) => updateSetting("showTranslation", value)} />
+            <CheckToggle label="뜻 표시" checked={settings.showMeaning} onChange={(value) => updateSetting("showMeaning", value)} />
+            <CheckToggle label="메모 표시" checked={settings.showMemo} onChange={(value) => updateSetting("showMemo", value)} />
+          </div>
+        </div>
+
+        {limitedMessage ? (
+          <div className="mt-4 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs font-bold leading-5 text-amber-700">
+            {limitedMessage}
+          </div>
+        ) : null}
+
+        <div className="mt-5 grid grid-cols-2 gap-3">
+          <button
+            type="button"
+            onClick={() => handleExportPdf("question")}
+            disabled={Boolean(pdfExporting)}
+            className="flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-3 font-black text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-blue-300"
+          >
+            {pdfExporting === "question" ? <Loader2 className="h-5 w-5 animate-spin" /> : <Printer className="h-5 w-5" />}
+            문제지 인쇄 / PDF 저장
+          </button>
+          <button
+            type="button"
+            onClick={() => handleExportPdf("answer")}
+            disabled={Boolean(pdfExporting)}
+            className="flex items-center justify-center gap-2 rounded-xl bg-purple-600 px-4 py-3 font-black text-white hover:bg-purple-700 disabled:cursor-not-allowed disabled:bg-purple-300"
+          >
+            {pdfExporting === "answer" ? <Loader2 className="h-5 w-5 animate-spin" /> : <Printer className="h-5 w-5" />}
+            정답지 인쇄 / PDF 저장
+          </button>
+        </div>
+      </div>
+
+      <div className="rounded-2xl border border-slate-200 bg-white p-5">
+        <div className="mb-4 flex items-center justify-between">
+          <div>
+            <p className="text-lg font-black">문제지 미리보기 데이터</p>
+            <p className="mt-1 text-sm font-semibold text-slate-500">
+              {selectedDayLabel} · {currentSourceMeta.badge} · 출력 예정 {printableCandidates.length}문항 / 문제화 가능 {allPrintableCount}문항
+            </p>
+          </div>
+        </div>
+
+        {!printableCandidates.length ? (
+          <div className="flex min-h-[420px] items-center justify-center rounded-2xl border border-dashed border-slate-300 text-sm font-bold text-slate-500">
+            문제지로 만들 수 있는 사용 후보가 없습니다.
+          </div>
+        ) : (
+          <div className="max-h-[760px] space-y-4 overflow-auto pr-2">
+            {printableCandidates.map((item, index) => (
+              <div key={item.id} className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+                <div className="flex items-center justify-between gap-3">
+                  <p className="font-black text-blue-700">{index + 1}. {settings.subTitle}</p>
+                  {item.sourceExamName ? (
+                    <p className="text-xs font-black text-blue-700">[{getShortSourceExamLabel(item.sourceExamName)}]</p>
+                  ) : null}
+                </div>
+                <div className="mt-2 grid grid-cols-[120px_1fr] items-center gap-2">
+                  <p className="text-xs font-black text-slate-500">출제 학교</p>
+                  <input
+                    type="text"
+                    value={item.sourceExamName || ""}
+                    onChange={(event) => updateCandidateSourceExamName(item.id, event.target.value)}
+                    placeholder="예: 2024학년도 한양대"
+                    className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold outline-none focus:border-blue-400"
+                  />
+                </div>
+                <p
+                  className="mt-3 whitespace-pre-wrap break-words rounded-xl bg-white p-3 text-sm font-semibold leading-6 text-slate-800"
+                  style={{ wordBreak: "keep-all" }}
+                >
+                  {getQuestionBodyText(item)}
+                </p>
+                <div className="mt-3 grid grid-cols-2 gap-2 text-sm font-bold text-slate-700">
+                  {(item.options || []).slice(0, 4).map((option, optionIndex) => (
+                    <p key={`${item.id}-${optionIndex}`}>{toCircleNumber(optionIndex + 1)} {option}</p>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+function ExportStep({
+  selectedCount,
+  printableCount,
+  notReadyCount,
+  handleSaveExcel,
+  handleExportPdf,
+  handleDownloadTxt,
+  pdfExporting,
+}) {
+  return (
+    <div className="grid grid-cols-3 gap-4">
+      <ActionCard
+        title="엑셀 D~L열 저장"
+        desc="A~C열은 유지하고 D열부터 추출 문맥/해석/출처/빈칸문제/보기/정답/확실도/메모를 저장합니다."
+        icon={<FileSpreadsheet className="h-8 w-8 text-green-600" />}
+        buttonText="엑셀 다운로드"
+        onClick={handleSaveExcel}
+      />
+
+      <ActionCard
+        title="문제지 인쇄 / PDF 저장"
+        desc={`사용 후보 ${selectedCount}개 중 문제화 가능한 ${printableCount}개만 문제지에 포함합니다.`}
+        icon={<Printer className="h-8 w-8 text-blue-600" />}
+        buttonText={pdfExporting === "question" ? "준비 중..." : "문제지 인쇄"}
+        onClick={() => handleExportPdf("question")}
+        disabled={Boolean(pdfExporting)}
+      />
+
+      <ActionCard
+        title="정답지 인쇄 / TXT"
+        desc={`문제화 불가 후보 ${notReadyCount}개는 제외됩니다. TXT 샘플도 함께 저장할 수 있습니다.`}
+        icon={<Printer className="h-8 w-8 text-purple-600" />}
+        buttonText={pdfExporting === "answer" ? "준비 중..." : "정답지 인쇄"}
+        onClick={() => handleExportPdf("answer")}
+        disabled={Boolean(pdfExporting)}
+        secondaryText="TXT 샘플 저장"
+        onSecondaryClick={handleDownloadTxt}
+      />
+    </div>
+  );
+}
+function UploadCard({ title, file, accept, icon, helper, onChange }) {
+  return (
+    <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+      <div className="mb-4 flex items-center justify-between">
+        <p className="font-black">{title}</p>
+        {file ? <Check className="h-5 w-5 text-green-600" /> : null}
+      </div>
+
+      <div className="flex items-center gap-3">
+        <div className="flex h-12 w-12 items-center justify-center rounded-xl bg-slate-50">{icon}</div>
+        <div className="min-w-0">
+          <p className="truncate text-sm font-black">{file?.name || "파일을 선택해주세요"}</p>
+          <p className="mt-1 text-xs font-semibold text-slate-500">{file ? `${(file.size / 1024 / 1024).toFixed(1)}MB` : helper}</p>
+        </div>
+      </div>
+
+      <label className="mt-4 flex cursor-pointer items-center justify-center gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-sm font-black text-slate-700 hover:bg-slate-50">
+        <Upload className="h-4 w-4" />
+        파일 선택
+        <input
+          type="file"
+          accept={accept}
+          className="hidden"
+          onChange={(event) => {
+            const selected = event.target.files?.[0];
+            if (selected) onChange(selected);
+            event.target.value = "";
+          }}
+        />
+      </label>
+    </div>
+  );
+}
+
+function SelectField({ label, value, onChange, children }) {
+  return (
+    <label className="block">
+      <span className="mb-1 block text-xs font-black text-slate-500">{label}</span>
+      <select
+        value={value}
+        onChange={(event) => onChange(event.target.value)}
+        className="h-11 w-full rounded-xl border border-slate-200 bg-white px-3 text-sm font-bold outline-none focus:border-blue-500"
+      >
+        {children}
+      </select>
+    </label>
+  );
+}
+
+function TextInput({ label, value, onChange, placeholder = "" }) {
+  return (
+    <label className="block">
+      <span className="mb-1 block text-xs font-black text-slate-500">{label}</span>
+      <input
+        value={value}
+        placeholder={placeholder}
+        onChange={(event) => onChange(event.target.value)}
+        className="h-11 w-full rounded-xl border border-slate-200 px-3 text-sm font-bold outline-none focus:border-blue-500"
+      />
+    </label>
+  );
+}
+
+function NumberInput({ label, value, onChange, min, max, step }) {
+  return (
+    <label className="block">
+      <span className="mb-1 block text-xs font-black text-slate-500">{label}</span>
+      <input
+        type="number"
+        min={min}
+        max={max}
+        step={step}
+        value={value}
+        onChange={(event) => onChange(Number(event.target.value))}
+        className="h-11 w-full rounded-xl border border-slate-200 px-3 text-sm font-bold outline-none focus:border-blue-500"
+      />
+    </label>
+  );
+}
+
+function CheckToggle({ label, checked, onChange }) {
+  return (
+    <label className="flex cursor-pointer items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-bold text-slate-700">
+      <input
+        type="checkbox"
+        checked={Boolean(checked)}
+        onChange={(event) => onChange(event.target.checked)}
+        className="h-4 w-4 accent-blue-600"
+      />
+      {label}
+    </label>
+  );
+}
+
+function InfoCard({ label, value }) {
+  return (
+    <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+      <p className="text-xs font-black text-slate-500">{label}</p>
+      <p className="mt-1 truncate font-black text-slate-900">{value}</p>
+    </div>
+  );
+}
+
+function ActionCard({ title, desc, icon, buttonText, onClick, disabled, secondaryText, onSecondaryClick }) {
+  return (
+    <div className="rounded-2xl border border-slate-200 bg-white p-6">
+      <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-slate-50">
+        {icon}
+      </div>
+      <p className="mt-5 text-xl font-black">{title}</p>
+      <p className="mt-3 min-h-[72px] text-sm font-semibold leading-6 text-slate-600">{desc}</p>
+      <button
+        type="button"
+        onClick={onClick}
+        disabled={disabled}
+        className="mt-5 w-full rounded-xl bg-blue-600 px-4 py-3 font-black text-white hover:bg-blue-700 disabled:cursor-not-allowed disabled:bg-blue-300"
+      >
+        {buttonText}
+      </button>
+      {secondaryText ? (
+        <button
+          type="button"
+          onClick={onSecondaryClick}
+          className="mt-2 w-full rounded-xl border border-slate-200 bg-white px-4 py-3 font-black text-slate-700 hover:bg-slate-50"
+        >
+          {secondaryText}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+function HighlightedText({ text, word }) {
+  const regex = new RegExp(`(\\b${escapeRegex(word)}\\b)`, "gi");
+  const parts = String(text || "").split(regex);
+
+  return (
+    <>
+      {parts.map((part, index) => {
+        const isMatch = normalizeEnglishWord(part) === normalizeEnglishWord(word);
+
+        return isMatch ? (
+          <mark key={`${part}-${index}`} className="rounded bg-yellow-200 px-1 font-black text-slate-900">
+            {part}
+          </mark>
+        ) : (
+          <React.Fragment key={`${part}-${index}`}>{part}</React.Fragment>
+        );
+      })}
+    </>
+  );
+}
+
+function PreviewBlock({ title, text, highlightWord }) {
+  return (
+    <div className="mt-6">
+      <p className="mb-2 font-black text-blue-700">{title}</p>
+      <div className="rounded-2xl border border-blue-100 bg-blue-50/40 p-4 text-base font-medium leading-8 text-slate-800">
+        <HighlightedText text={text} word={highlightWord} />
+      </div>
+    </div>
+  );
+}
+
+function QuestionPreview({ candidate }) {
+  return (
+    <div className="mt-6">
+      <p className="mb-2 font-black text-blue-700">빈칸 문제로 변환 미리보기</p>
+      <div className={cx("rounded-2xl border p-4", candidate.problemReady ? "border-slate-200 bg-white" : "border-red-200 bg-red-50")}>
+        <p className="text-sm font-black text-slate-500">다음 글의 빈칸에 들어갈 말로 가장 적절한 것을 고르시오.</p>
+        <p className="mt-4 text-lg font-semibold leading-8 text-slate-900">{candidate.blankQuestion || "빈칸 문제를 생성할 수 없습니다."}</p>
+        <div className="mt-4 grid grid-cols-2 gap-2 border-t border-slate-200 pt-4">
+          {(candidate.options || []).map((option, index) => (
+            <p key={`${option}-${index}`} className="text-base font-bold text-slate-700">
+              {toCircleNumber(index + 1)} {option}
+            </p>
+          ))}
+        </div>
+        <p className="mt-3 text-sm font-black text-green-700">
+          정답: {toCircleNumber((candidate.answerIndex ?? 0) + 1)} {candidate.answerWord} / {candidate.answerMeaning}
+        </p>
+        {!candidate.problemReady ? (
+          <p className="mt-2 text-sm font-bold text-red-600">문제화 불가: 직접 수정에서 빈칸/보기/정답을 확인해주세요.</p>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+function PdfPagePreview({
+  pageNo,
+  imageUrl,
+  loading,
+  error,
+  scale,
+  highlightBoxes = [],
+  pdfFileUrl = "",
+  onZoomIn,
+  onZoomOut,
+}) {
+  const safeScale = scale || 1;
+  const [imageLooksBlank, setImageLooksBlank] = useState(false);
+
+  useEffect(() => {
+    setImageLooksBlank(false);
+  }, [imageUrl, pageNo]);
+
+  const browserPreviewSrc = pdfFileUrl
+    ? `${pdfFileUrl}#page=${Math.max(1, Number(pageNo) || 1)}&zoom=${Math.round(safeScale * 100)}`
+    : "";
+
+  const handlePreviewImageLoad = (event) => {
+    const image = event.currentTarget;
+
+    try {
+      const naturalWidth = image.naturalWidth || image.width || 0;
+      const naturalHeight = image.naturalHeight || image.height || 0;
+
+      if (!naturalWidth || !naturalHeight) {
+        setImageLooksBlank(false);
+        return;
+      }
+
+      const sampleWidth = Math.min(160, naturalWidth);
+      const sampleHeight = Math.min(220, naturalHeight);
+      const canvas = document.createElement("canvas");
+      const context = canvas.getContext("2d", { willReadFrequently: true });
+
+      if (!context) {
+        setImageLooksBlank(false);
+        return;
+      }
+
+      canvas.width = sampleWidth;
+      canvas.height = sampleHeight;
+      context.drawImage(image, 0, 0, sampleWidth, sampleHeight);
+
+      const pixels = context.getImageData(0, 0, sampleWidth, sampleHeight).data;
+      let sampled = 0;
+      let nonWhite = 0;
+
+      for (let index = 0; index < pixels.length; index += 4 * 6) {
+        const red = pixels[index];
+        const green = pixels[index + 1];
+        const blue = pixels[index + 2];
+        const alpha = pixels[index + 3];
+
+        if (alpha < 10) continue;
+
+        sampled += 1;
+
+        if (!(red >= 245 && green >= 245 && blue >= 245)) {
+          nonWhite += 1;
+        }
+      }
+
+      const nonWhiteRatio = sampled ? nonWhite / sampled : 1;
+      setImageLooksBlank(nonWhiteRatio < 0.003);
+    } catch (loadError) {
+      setImageLooksBlank(false);
+    }
+  };
+
+  const validHighlightBoxes = (Array.isArray(highlightBoxes) ? highlightBoxes : [])
+    .map((box, index) => {
+      const viewportWidth = Number(box.viewportWidth) || 0;
+      const viewportHeight = Number(box.viewportHeight) || 0;
+      const rawX = Number(box.x);
+      const rawY = Number(box.y);
+      const rawWidth = Number(box.width);
+      const rawHeight = Number(box.height);
+
+      if (!viewportWidth || !viewportHeight) return null;
+      if (![rawX, rawY, rawWidth, rawHeight].every(Number.isFinite)) return null;
+      if (rawWidth <= 0 || rawHeight <= 0) return null;
+
+      const left = rawX * safeScale;
+      const topBase = box.source === "ocr"
+        ? rawY
+        : viewportHeight - rawY - rawHeight;
+      const top = Math.max(0, topBase * safeScale);
+      const width = rawWidth * safeScale;
+      const height = rawHeight * safeScale;
+      const pageWidth = viewportWidth * safeScale;
+      const pageHeight = viewportHeight * safeScale;
+
+      if (left < 0 || top < 0) return null;
+      if (left + width > pageWidth + 4) return null;
+      if (top + height > pageHeight + 4) return null;
+      if (width > pageWidth * 0.4) return null;
+      if (height > pageHeight * 0.1) return null;
+
+      return {
+        key: `${box.text || "highlight"}-${index}`,
+        left,
+        top,
+        width: Math.max(8, width),
+        height: Math.max(6, height),
+      };
+    })
+    .filter(Boolean);
+
+  const hasHighlights = validHighlightBoxes.length > 0;
+  const shouldUseBrowserPreview = Boolean(imageLooksBlank && browserPreviewSrc);
+  const shouldShowHighlights = Boolean(!shouldUseBrowserPreview && !imageLooksBlank && hasHighlights);
+
+  return (
+    <div className="mt-6">
+      <div className="mb-2 flex items-center justify-between gap-3">
+        <p className="font-black text-blue-700">PDF 원문 페이지 전체 미리보기</p>
+        <div className="flex items-center gap-2">
+          <span className="rounded-full bg-slate-100 px-2.5 py-1 text-xs font-black text-slate-600">
+            p.{pageNo || "-"} · {Math.round(safeScale * 100)}%
+          </span>
+          <button
+            type="button"
+            onClick={onZoomOut}
+            className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-black text-slate-700 hover:bg-slate-50"
+          >
+            축소
+          </button>
+          <button
+            type="button"
+            onClick={onZoomIn}
+            className="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs font-black text-slate-700 hover:bg-slate-50"
+          >
+            확대
+          </button>
+        </div>
+      </div>
+
+      <div className="max-h-[720px] overflow-auto rounded-2xl border border-slate-200 bg-slate-100 p-3">
+        {loading ? (
+          <div className="flex min-h-[360px] items-center justify-center gap-2 text-sm font-black text-slate-500">
+            <Loader2 className="h-5 w-5 animate-spin" />
+            PDF 페이지 이미지를 불러오는 중입니다.
+          </div>
+        ) : error ? (
+          <div className="flex min-h-[240px] items-center justify-center rounded-xl border border-red-100 bg-red-50 p-6 text-center text-sm font-bold text-red-600">
+            {error}
+          </div>
+        ) : imageUrl ? (
+          shouldUseBrowserPreview ? (
+            <div className="mx-auto w-fit">
+              <div className="mb-2 rounded-xl border border-amber-100 bg-amber-50 px-3 py-2 text-xs font-black text-amber-700">
+                페이지 이미지가 거의 빈 화면으로 렌더링되어 하이라이트를 숨기고 PDF 원문 페이지를 직접 표시합니다.
+              </div>
+              <iframe
+                title={`PDF ${pageNo}페이지 원문 미리보기`}
+                src={browserPreviewSrc}
+                className="h-[680px] w-[920px] rounded-xl border border-slate-200 bg-white shadow"
+              />
+            </div>
+          ) : (
+            <div className="relative mx-auto w-fit">
+              <img
+                src={imageUrl}
+                alt={`PDF ${pageNo}페이지 원문 미리보기`}
+                className="block max-w-none rounded-xl bg-white shadow"
+                onLoad={handlePreviewImageLoad}
+              />
+              {shouldShowHighlights ? (
+                <div className="pointer-events-none absolute inset-0">
+                  {validHighlightBoxes.map((box) => (
+                    <div
+                      key={box.key}
+                      className="absolute rounded bg-yellow-300/55 ring-2 ring-yellow-400/70"
+                      style={{
+                        left: box.left,
+                        top: box.top,
+                        width: box.width,
+                        height: box.height,
+                      }}
+                    />
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          )
+        ) : (
+          <div className="flex min-h-[240px] items-center justify-center rounded-xl border border-dashed border-slate-300 bg-white text-sm font-bold text-slate-500">
+            후보를 선택하면 해당 PDF 페이지 전체가 이미지로 표시됩니다.
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+function EditCandidateModal({ candidate, setCandidate, onClose, onApply }) {
+  const updateOption = (index, value) => {
+    const next = [...(candidate.options || [])];
+    next[index] = value;
+    setCandidate({ ...candidate, options: next });
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/40 p-6">
+      <div className="max-h-[90vh] w-full max-w-4xl overflow-auto rounded-3xl bg-white p-6 shadow-2xl">
+        <div className="mb-5 flex items-center justify-between">
+          <div>
+            <p className="text-2xl font-black">직접 수정</p>
+            <p className="mt-1 text-sm font-semibold text-slate-500">{candidate.word} / {candidate.meaning}</p>
+          </div>
+          <button type="button" onClick={onClose} className="rounded-xl p-2 hover:bg-slate-100">
+            <X className="h-6 w-6" />
+          </button>
+        </div>
+
+        <label className="mb-4 block">
+          <span className="mb-1 block text-sm font-black">원문 문맥</span>
+          <textarea
+            value={candidate.contextText || ""}
+            onChange={(event) => setCandidate({ ...candidate, contextText: event.target.value })}
+            rows={5}
+            className="w-full rounded-xl border border-slate-200 p-3 text-sm font-medium leading-6 outline-none focus:border-blue-500"
+          />
+        </label>
+
+        <label className="mb-4 block">
+          <span className="mb-1 block text-sm font-black">해석</span>
+          <textarea
+            value={candidate.translation || ""}
+            onChange={(event) => setCandidate({ ...candidate, translation: event.target.value })}
+            rows={3}
+            className="w-full rounded-xl border border-slate-200 p-3 text-sm font-medium leading-6 outline-none focus:border-blue-500"
+          />
+        </label>
+
+        <label className="mb-4 block">
+          <span className="mb-1 block text-sm font-black">빈칸 문맥</span>
+          <textarea
+            value={candidate.blankContext || ""}
+            onChange={(event) => setCandidate({ ...candidate, blankContext: event.target.value })}
+            rows={5}
+            className="w-full rounded-xl border border-slate-200 p-3 text-sm font-medium leading-6 outline-none focus:border-blue-500"
+          />
+        </label>
+
+        <label className="mb-4 block">
+          <span className="mb-1 block text-sm font-black">빈칸 문제 문장</span>
+          <textarea
+            value={candidate.blankQuestion || ""}
+            onChange={(event) => setCandidate({ ...candidate, blankQuestion: event.target.value })}
+            rows={3}
+            className="w-full rounded-xl border border-slate-200 p-3 text-sm font-medium leading-6 outline-none focus:border-blue-500"
+          />
+        </label>
+
+        <div className="mb-4 grid grid-cols-2 gap-3">
+          {[0, 1, 2, 3].map((index) => (
+            <label key={index} className="block">
+              <span className="mb-1 block text-sm font-black">보기 {toCircleNumber(index + 1)}</span>
+              <input
+                value={candidate.options?.[index] || ""}
+                onChange={(event) => updateOption(index, event.target.value)}
+                className="h-11 w-full rounded-xl border border-slate-200 px-3 text-sm font-bold outline-none focus:border-blue-500"
+              />
+            </label>
+          ))}
+        </div>
+
+        <div className="mb-4 grid grid-cols-2 gap-3">
+          <SelectField
+            label="정답 번호"
+            value={String(candidate.answerIndex ?? 0)}
+            onChange={(value) => setCandidate({ ...candidate, answerIndex: Number(value) })}
+          >
+            <option value="0">①</option>
+            <option value="1">②</option>
+            <option value="2">③</option>
+            <option value="3">④</option>
+          </SelectField>
+
+          <label className="block">
+            <span className="mb-1 block text-xs font-black text-slate-500">메모</span>
+            <input
+              value={candidate.memo || ""}
+              onChange={(event) => setCandidate({ ...candidate, memo: event.target.value })}
+              className="h-11 w-full rounded-xl border border-slate-200 px-3 text-sm font-bold outline-none focus:border-blue-500"
+            />
+          </label>
+        </div>
+
+        <div className="flex justify-end gap-3">
+          <button type="button" onClick={onClose} className="rounded-xl border border-slate-200 bg-white px-5 py-3 font-black text-slate-700">
+            취소
+          </button>
+          <button type="button" onClick={onApply} className="rounded-xl bg-blue-600 px-5 py-3 font-black text-white">
+            수정 적용
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}

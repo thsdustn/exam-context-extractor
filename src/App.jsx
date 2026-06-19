@@ -2896,7 +2896,7 @@ async function exportCandidatesPdf({
     throw new Error(type === "answer" ? "정답지로 만들 사용 후보가 없습니다." : "문제지로 만들 사용 후보가 없습니다.");
   }
 
-  const perPage = type === "answer" ? 14 : 10;
+  const perPage = type === "answer" ? 5 : 10;
 
   const pages = [];
   for (let i = 0; i < printable.length; i += perPage) {

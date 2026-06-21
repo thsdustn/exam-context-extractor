@@ -2390,6 +2390,217 @@ function getExcelBankRowFromCandidate(candidate, order = 0) {
   };
 }
 
+function getSheetCellAddress(rowIndex, columnIndex) {
+  return XLSX.utils.encode_cell({ r: rowIndex, c: columnIndex });
+}
+
+function getSheetCellValue(sheet, rowIndex, columnIndex) {
+  if (!sheet || !Number.isInteger(rowIndex) || !Number.isInteger(columnIndex)) return "";
+  return sheet[getSheetCellAddress(rowIndex, columnIndex)]?.v ?? "";
+}
+
+function isBlankExcelValue(value) {
+  return cleanPdfText(value || "") === "";
+}
+
+function expandSheetRange(sheet, rowIndex, columnIndex) {
+  const currentRange = sheet["!ref"]
+    ? XLSX.utils.decode_range(sheet["!ref"])
+    : { s: { r: 0, c: 0 }, e: { r: 0, c: 0 } };
+
+  currentRange.s.r = Math.min(currentRange.s.r, rowIndex);
+  currentRange.s.c = Math.min(currentRange.s.c, columnIndex);
+  currentRange.e.r = Math.max(currentRange.e.r, rowIndex);
+  currentRange.e.c = Math.max(currentRange.e.c, columnIndex);
+
+  sheet["!ref"] = XLSX.utils.encode_range(currentRange);
+}
+
+function setSheetCellValue(sheet, rowIndex, columnIndex, value) {
+  if (!sheet || !Number.isInteger(rowIndex) || !Number.isInteger(columnIndex)) return;
+
+  const safeValue = value ?? "";
+  const address = getSheetCellAddress(rowIndex, columnIndex);
+
+  sheet[address] = {
+    t: typeof safeValue === "number" ? "n" : "s",
+    v: safeValue,
+  };
+
+  expandSheetRange(sheet, rowIndex, columnIndex);
+}
+
+function setSheetCellValueIfBlank(sheet, rowIndex, columnIndex, value) {
+  if (value === undefined || value === null || value === "") return;
+
+  const currentValue = getSheetCellValue(sheet, rowIndex, columnIndex);
+
+  if (!isBlankExcelValue(currentValue)) return;
+
+  setSheetCellValue(sheet, rowIndex, columnIndex, value);
+}
+
+function getColumnIndexFromHeaderMap(headerMap, headerNames) {
+  for (const name of headerNames) {
+    const key = normalizeExcelHeader(name);
+    if (headerMap.has(key)) return headerMap.get(key);
+  }
+
+  return -1;
+}
+
+function getNextExcelColumnIndex(sheet) {
+  const range = sheet?.["!ref"]
+    ? XLSX.utils.decode_range(sheet["!ref"])
+    : { s: { r: 0, c: 0 }, e: { r: 0, c: 0 } };
+
+  return range.e.c + 1;
+}
+
+function ensureExcelColumn(sheet, headerRowIndex, headerMap, headerNames, fallbackIndex, headerText) {
+  const foundIndex = getColumnIndexFromHeaderMap(headerMap, headerNames);
+
+  if (foundIndex >= 0) return foundIndex;
+
+  let columnIndex = -1;
+
+  if (Number.isInteger(fallbackIndex)) {
+    const fallbackHeaderValue = getSheetCellValue(sheet, headerRowIndex, fallbackIndex);
+
+    if (isBlankExcelValue(fallbackHeaderValue)) {
+      columnIndex = fallbackIndex;
+    }
+  }
+
+  if (columnIndex < 0) {
+    columnIndex = getNextExcelColumnIndex(sheet);
+  }
+
+  setSheetCellValue(sheet, headerRowIndex, columnIndex, headerText);
+  headerMap.set(normalizeExcelHeader(headerText), columnIndex);
+
+  return columnIndex;
+}
+
+function getExcelProblemColumnInfo(sheet) {
+  const rows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: "" });
+  const { headerRowIndex, headerMap } = getExcelHeaderInfo(rows);
+  const safeHeaderRowIndex = headerRowIndex >= 0 ? headerRowIndex : 0;
+
+  const columns = {
+    no: ensureExcelColumn(sheet, safeHeaderRowIndex, headerMap, ["번호", "No", "NO", "no"], 0, "번호"),
+    day: ensureExcelColumn(sheet, safeHeaderRowIndex, headerMap, ["DAY", "Day", "day"], 1, "DAY"),
+    word: ensureExcelColumn(sheet, safeHeaderRowIndex, headerMap, ["단어", "영어", "영단어", "word", "Word", "en"], 2, "단어"),
+    meaning: ensureExcelColumn(sheet, safeHeaderRowIndex, headerMap, ["뜻", "한국어", "의미", "meaning", "Meaning", "ko"], 3, "뜻"),
+    example: ensureExcelColumn(sheet, safeHeaderRowIndex, headerMap, ["예문", "추출 예문 / 기출 문맥", "추출예문", "기출문맥", "context", "example"], 4, "예문"),
+    translation: ensureExcelColumn(sheet, safeHeaderRowIndex, headerMap, ["해석", "예문 해석", "translation", "explanation"], 5, "해석"),
+    pageNo: ensureExcelColumn(sheet, safeHeaderRowIndex, headerMap, ["PDF 페이지", "PDF페이지", "페이지", "page", "pageNo"], 6, "PDF 페이지"),
+    blankQuestion: ensureExcelColumn(sheet, safeHeaderRowIndex, headerMap, ["빈칸 문제", "빈칸문제", "blankQuestion", "question"], 7, "빈칸 문제"),
+    answer: ensureExcelColumn(sheet, safeHeaderRowIndex, headerMap, ["정답", "answer"], 8, "정답"),
+    sourceExamName: ensureExcelColumn(sheet, safeHeaderRowIndex, headerMap, ["출제 학교", "출제학교", "출제 학교/시험명", "시험명", "sourceExamName"], 9, "출제 학교"),
+  };
+
+  return {
+    headerRowIndex: safeHeaderRowIndex,
+    columns,
+  };
+}
+
+function getExcelRowHasProblemValues(sheet, rowIndex, columns) {
+  return Boolean(
+    cleanPdfText(getSheetCellValue(sheet, rowIndex, columns.example) || "") ||
+    cleanPdfText(getSheetCellValue(sheet, rowIndex, columns.translation) || "") ||
+    cleanPdfText(getSheetCellValue(sheet, rowIndex, columns.pageNo) || "") ||
+    cleanPdfText(getSheetCellValue(sheet, rowIndex, columns.blankQuestion) || "") ||
+    cleanPdfText(getSheetCellValue(sheet, rowIndex, columns.answer) || "") ||
+    cleanPdfText(getSheetCellValue(sheet, rowIndex, columns.sourceExamName) || "")
+  );
+}
+
+function writeExcelProblemValuesPreservingExisting(sheet, rowIndex, columns, row) {
+  setSheetCellValueIfBlank(sheet, rowIndex, columns.no, row.no);
+  setSheetCellValueIfBlank(sheet, rowIndex, columns.day, row.day);
+  setSheetCellValueIfBlank(sheet, rowIndex, columns.word, row.word);
+  setSheetCellValueIfBlank(sheet, rowIndex, columns.meaning, row.meaning);
+  setSheetCellValueIfBlank(sheet, rowIndex, columns.example, row.example);
+  setSheetCellValueIfBlank(sheet, rowIndex, columns.translation, row.translation);
+  setSheetCellValueIfBlank(sheet, rowIndex, columns.pageNo, row.pageNo);
+  setSheetCellValueIfBlank(sheet, rowIndex, columns.blankQuestion, row.blankQuestion);
+  setSheetCellValueIfBlank(sheet, rowIndex, columns.answer, row.answer);
+  setSheetCellValueIfBlank(sheet, rowIndex, columns.sourceExamName, row.sourceExamName);
+}
+
+function appendExcelProblemRow(sheet, rowIndex, columns, row) {
+  setSheetCellValue(sheet, rowIndex, columns.no, row.no);
+  setSheetCellValue(sheet, rowIndex, columns.day, row.day);
+  setSheetCellValue(sheet, rowIndex, columns.word, row.word);
+  setSheetCellValue(sheet, rowIndex, columns.meaning, row.meaning);
+  setSheetCellValue(sheet, rowIndex, columns.example, row.example);
+  setSheetCellValue(sheet, rowIndex, columns.translation, row.translation);
+  setSheetCellValue(sheet, rowIndex, columns.pageNo, row.pageNo);
+  setSheetCellValue(sheet, rowIndex, columns.blankQuestion, row.blankQuestion);
+  setSheetCellValue(sheet, rowIndex, columns.answer, row.answer);
+  setSheetCellValue(sheet, rowIndex, columns.sourceExamName, row.sourceExamName);
+}
+
+function getNextAppendRowIndex(sheet) {
+  const range = sheet?.["!ref"]
+    ? XLSX.utils.decode_range(sheet["!ref"])
+    : { s: { r: 0, c: 0 }, e: { r: 0, c: 0 } };
+
+  return range.e.r + 1;
+}
+
+function getExistingExcelProblemKeySet(words) {
+  const keys = new Set();
+
+  (Array.isArray(words) ? words : []).forEach((word) => {
+    const example = cleanPdfText(word?.storedExample || word?.storedBlankQuestion || "");
+
+    if (!example) return;
+
+    keys.add(
+      getStoredExcelProblemKey({
+        no: word.no,
+        word: word.en,
+        example,
+      })
+    );
+  });
+
+  return keys;
+}
+
+function applyExcelColumnWidths(sheet, columns) {
+  const existingCols = Array.isArray(sheet["!cols"]) ? [...sheet["!cols"]] : [];
+
+  const widths = {
+    no: 8,
+    day: 10,
+    word: 18,
+    meaning: 34,
+    example: 68,
+    translation: 58,
+    pageNo: 12,
+    blankQuestion: 68,
+    answer: 34,
+    sourceExamName: 22,
+  };
+
+  Object.entries(widths).forEach(([key, width]) => {
+    const columnIndex = columns[key];
+    if (!Number.isInteger(columnIndex)) return;
+
+    existingCols[columnIndex] = existingCols[columnIndex] || { wch: width };
+
+    if (!existingCols[columnIndex].wch) {
+      existingCols[columnIndex].wch = width;
+    }
+  });
+
+  sheet["!cols"] = existingCols;
+}
+
 function saveCandidatesToExcel({ candidates, vocabWorkbook, vocabSheetName, vocabFile, words, dayWords, allWords, difficulty }) {
   const usedCandidates = getPrintableCandidates(candidates, dayWords, allWords, difficulty);
 
@@ -2407,120 +2618,62 @@ function saveCandidatesToExcel({ candidates, vocabWorkbook, vocabSheetName, voca
     throw new Error("원본 엑셀 시트를 찾을 수 없습니다.");
   }
 
-  const headers = [
-    "번호",
-    "DAY",
-    "단어",
-    "뜻",
-    "예문",
-    "해석",
-    "PDF 페이지",
-    "빈칸 문제",
-    "정답",
-    "출제 학교",
-  ];
-
-  const rows = (Array.isArray(words) ? words : []).map((word, index) => getExcelBankRowFromWord(word, index));
-  const existingByProblemKey = new Map();
-
-  rows.forEach((row, index) => {
-    const key = getStoredExcelProblemKey({
-      no: row.no,
-      word: row.word,
-      example: row.example,
-    });
-
-    if (cleanPdfText(row.example)) {
-      existingByProblemKey.set(key, index);
-    }
-  });
+  const sheet = workbook.Sheets[vocabSheetName];
+  const { columns } = getExcelProblemColumnInfo(sheet);
+  const existingProblemKeys = getExistingExcelProblemKeySet(words);
+  let appendRowIndex = getNextAppendRowIndex(sheet);
 
   usedCandidates.forEach((candidate, index) => {
-    const row = getExcelBankRowFromCandidate(candidate, rows.length + index);
+    const row = getExcelBankRowFromCandidate(candidate, index);
     const problemKey = getStoredExcelProblemKey({
       no: row.no,
       word: row.word,
-      example: row.example,
+      example: row.example || row.blankQuestion,
     });
 
-    if (existingByProblemKey.has(problemKey)) {
-      rows[existingByProblemKey.get(problemKey)] = {
-        ...rows[existingByProblemKey.get(problemKey)],
-        ...row,
-      };
-      return;
-    }
+    if (existingProblemKeys.has(problemKey)) {
+      const matchedStoredWord = (Array.isArray(words) ? words : []).find((word) => {
+        const storedExample = cleanPdfText(word?.storedExample || word?.storedBlankQuestion || "");
+        const storedKey = getStoredExcelProblemKey({
+          no: word.no,
+          word: word.en,
+          example: storedExample,
+        });
 
-    const reusableEmptyIndex = rows.findIndex((item) => {
-      return (
-        Number(item.no) === Number(row.no) &&
-        normalizeEnglishWord(item.word) === normalizeEnglishWord(row.word) &&
-        !cleanPdfText(item.example) &&
-        !cleanPdfText(item.blankQuestion)
-      );
-    });
+        return storedKey === problemKey && Number.isInteger(word.rowIndex);
+      });
 
-    if (reusableEmptyIndex >= 0) {
-      rows[reusableEmptyIndex] = {
-        ...rows[reusableEmptyIndex],
-        ...row,
-        order: rows[reusableEmptyIndex].order,
-      };
-
-      if (cleanPdfText(row.example)) {
-        existingByProblemKey.set(problemKey, reusableEmptyIndex);
+      if (matchedStoredWord) {
+        writeExcelProblemValuesPreservingExisting(sheet, matchedStoredWord.rowIndex, columns, row);
       }
 
       return;
     }
 
-    rows.push(row);
-
-    if (cleanPdfText(row.example)) {
-      existingByProblemKey.set(problemKey, rows.length - 1);
-    }
-  });
-
-  const sortedRows = rows
-    .filter((row) => row.word && row.meaning)
-    .sort((a, b) => {
-      const noDiff = (Number(a.no) || 0) - (Number(b.no) || 0);
-      if (noDiff !== 0) return noDiff;
-      return (Number(a.order) || 0) - (Number(b.order) || 0);
+    const matchedWord = (Array.isArray(words) ? words : []).find((word) => {
+      return (
+        Number(word.no) === Number(row.no) &&
+        normalizeEnglishWord(word.en) === normalizeEnglishWord(row.word)
+      );
     });
 
-  const aoa = [
-    headers,
-    ...sortedRows.map((row) => [
-      row.no,
-      row.day,
-      row.word,
-      row.meaning,
-      row.example,
-      row.translation,
-      row.pageNo,
-      row.blankQuestion,
-      row.answer,
-      row.sourceExamName,
-    ]),
-  ];
+    const targetRowIndex = Number.isInteger(matchedWord?.rowIndex) ? matchedWord.rowIndex : -1;
+    const canUseOriginalRow =
+      targetRowIndex >= 0 &&
+      !getExcelRowHasProblemValues(sheet, targetRowIndex, columns);
 
-  const sheet = XLSX.utils.aoa_to_sheet(aoa);
+    if (canUseOriginalRow) {
+      writeExcelProblemValuesPreservingExisting(sheet, targetRowIndex, columns, row);
+      existingProblemKeys.add(problemKey);
+      return;
+    }
 
-  sheet["!cols"] = [
-    { wch: 8 },
-    { wch: 10 },
-    { wch: 18 },
-    { wch: 34 },
-    { wch: 68 },
-    { wch: 58 },
-    { wch: 12 },
-    { wch: 68 },
-    { wch: 34 },
-    { wch: 22 },
-  ];
+    appendExcelProblemRow(sheet, appendRowIndex, columns, row);
+    existingProblemKeys.add(problemKey);
+    appendRowIndex += 1;
+  });
 
-  workbook.Sheets[vocabSheetName] = sheet;
+  applyExcelColumnWidths(sheet, columns);
 
   const baseName = getSafeFileBaseName(vocabFile?.name, "MVP1");
   XLSX.writeFile(workbook, `${baseName}_누적문제은행.xlsx`);

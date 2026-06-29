@@ -101,6 +101,7 @@ const DEFAULT_EXPORT_SETTINGS = {
   testSourceLabel: "",
   questionCountMode: "10",
   questionCount: 10,
+  questionOutputType: "multipleChoice",
   showDate: true,
   showDay: true,
   showQuestionCount: true,
@@ -223,7 +224,12 @@ function shuffle(items) {
 }
 
 function toCircleNumber(value) {
-  const circles = ["", "①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩"];
+  const circles = [
+    "",
+    "①", "②", "③", "④", "⑤", "⑥", "⑦", "⑧", "⑨", "⑩",
+    "⑪", "⑫", "⑬", "⑭", "⑮", "⑯", "⑰", "⑱", "⑲", "⑳",
+  ];
+
   return circles[value] || String(value);
 }
 
@@ -2224,6 +2230,160 @@ function getLimitedPrintableCandidates(candidates, settings) {
   return printable.slice(0, limit);
 }
 
+function getStableWordBankSortValue(value) {
+  const text = String(value || "");
+  let hash = 0;
+
+  for (let index = 0; index < text.length; index += 1) {
+    hash = (hash * 31 + text.charCodeAt(index)) % 1000003;
+  }
+
+  return hash;
+}
+
+function buildWordBankOptionsFromCandidates(candidates) {
+  const seen = new Set();
+  const options = [];
+
+  (Array.isArray(candidates) ? candidates : []).forEach((candidate) => {
+    const answerWord = String(candidate?.answerWord || candidate?.word || "").trim();
+    const key = normalizeEnglishWord(answerWord);
+
+    if (!answerWord || !key || seen.has(key)) return;
+
+    seen.add(key);
+    options.push(answerWord);
+  });
+
+  return options.sort((a, b) => {
+    return getStableWordBankSortValue(`${a}-${options.length}`) - getStableWordBankSortValue(`${b}-${options.length}`);
+  });
+}
+
+function getWordBankAnswerIndex(candidate, wordBankOptions = []) {
+  const answerKey = normalizeEnglishWord(candidate?.answerWord || candidate?.word);
+
+  return (Array.isArray(wordBankOptions) ? wordBankOptions : []).findIndex((option) => {
+    return normalizeEnglishWord(option) === answerKey;
+  });
+}
+
+function getWordBankAnswerNumber(candidate, wordBankOptions = []) {
+  const answerIndex = getWordBankAnswerIndex(candidate, wordBankOptions);
+
+  return answerIndex >= 0 ? toCircleNumber(answerIndex + 1) : "";
+}
+
+function getWordBankGuideText() {
+  return "* 빈칸에 알맞은 단어를 보기에서 골라 쓰세요.";
+}
+
+function createWordBankOptionsBox(wordBankOptions = [], settings = {}, mode = "question") {
+  const fontSize = mode === "answer"
+    ? Math.max(8, Number(settings.answerFontSize || 9.5) - 0.2)
+    : Math.max(7.8, Number(settings.questionFontSize || 8.2) - 0.2);
+
+  const box = createEl("div", {
+    marginBottom: mode === "answer" ? "10px" : "8px",
+    padding: "8px 9px",
+    border: "1px solid #bfdbfe",
+    borderRadius: "10px",
+    backgroundColor: "#eff6ff",
+    breakInside: "avoid",
+    pageBreakInside: "avoid",
+  });
+
+  const grid = createEl("div", {
+    display: "grid",
+    gridTemplateColumns: "repeat(5, minmax(0, 1fr))",
+    gap: "4px 8px",
+    fontSize: `${fontSize}px`,
+    lineHeight: "1.25",
+    fontWeight: "900",
+    color: "#1e3a8a",
+  });
+
+  (Array.isArray(wordBankOptions) ? wordBankOptions : []).forEach((word, index) => {
+    grid.appendChild(createEl("div", {
+      minWidth: "0",
+      overflow: "hidden",
+      textOverflow: "ellipsis",
+      whiteSpace: "nowrap",
+    }, `${toCircleNumber(index + 1)} ${word}`));
+  });
+
+  box.appendChild(grid);
+
+  return box;
+}
+
+function getReplacementWrongWord(candidate) {
+  const answerKey = normalizeEnglishWord(candidate?.answerWord || candidate?.word);
+
+  return ((Array.isArray(candidate?.options) ? candidate.options : []).find((option) => {
+    const optionKey = normalizeEnglishWord(option);
+    return optionKey && optionKey !== answerKey;
+  }) || "").trim();
+}
+
+function getReplacementGuideText() {
+  return "밑줄 친 단어를 문맥상 가장 적절한 단어로 바꾸면?";
+}
+
+function buildReplacementQuestionParts(candidate) {
+  const questionText = getQuestionBodyText(candidate);
+  const wrongWord = getReplacementWrongWord(candidate);
+  const blankMarker = "______";
+
+  if (!questionText || !wrongWord || !questionText.includes(blankMarker)) {
+    return {
+      beforeText: questionText || "",
+      underlinedWord: "",
+      afterText: "",
+    };
+  }
+
+  const blankIndex = questionText.indexOf(blankMarker);
+
+  return {
+    beforeText: questionText.slice(0, blankIndex),
+    underlinedWord: wrongWord,
+    afterText: questionText.slice(blankIndex + blankMarker.length),
+  };
+}
+
+function appendReplacementQuestionParts(parent, parts) {
+  parent.appendChild(document.createTextNode(parts?.beforeText || ""));
+
+  if (parts?.underlinedWord) {
+    parent.appendChild(createEl("span", {
+      textDecorationLine: "underline",
+      textDecorationThickness: "1.5px",
+      textUnderlineOffset: "2px",
+      fontWeight: "900",
+      color: "#0f172a",
+    }, parts.underlinedWord));
+  }
+
+  parent.appendChild(document.createTextNode(parts?.afterText || ""));
+}
+
+function ReplacementQuestionText({ candidate }) {
+  const parts = buildReplacementQuestionParts(candidate);
+
+  if (!parts.underlinedWord) {
+    return <>{parts.beforeText}</>;
+  }
+
+  return (
+    <>
+      {parts.beforeText}
+      <span className="font-black underline underline-offset-2 decoration-[1.5px]">{parts.underlinedWord}</span>
+      {parts.afterText}
+    </>
+  );
+}
+
 function hasStoredExcelProblem(word) {
   return Boolean(
     cleanPdfText(word?.storedExample || "") ||
@@ -2759,7 +2919,10 @@ function createExportHeader(settings, meta = {}, mode = "question") {
   return header;
 }
 
-function createQuestionPdfPage(pageItems, startIndex, settings, meta) {
+function createQuestionPdfPage(pageItems, startIndex, settings, meta, wordBankOptions = []) {
+  const isWordBank = settings?.questionOutputType === "wordBank";
+  const isReplacement = settings?.questionOutputType === "replacement" || settings?.questionOutputType === "contextReplacement";
+
   const page = createEl("div", {
     width: "794px",
     minHeight: "1123px",
@@ -2772,6 +2935,18 @@ function createQuestionPdfPage(pageItems, startIndex, settings, meta) {
 
   page.appendChild(createExportHeader(settings, meta, "question"));
 
+  if (isWordBank) {
+    page.appendChild(createEl("div", {
+      marginBottom: "6px",
+      color: "#1e3a8a",
+      fontSize: `${Math.max(8.5, settings.questionFontSize)}px`,
+      fontWeight: "900",
+      lineHeight: "1.2",
+    }, getWordBankGuideText()));
+
+    page.appendChild(createWordBankOptionsBox(wordBankOptions, settings, "question"));
+  }
+
   const content = createEl("div", {
     columnCount: "1",
     columnGap: "0",
@@ -2780,6 +2955,8 @@ function createQuestionPdfPage(pageItems, startIndex, settings, meta) {
   pageItems.forEach((item, localIndex) => {
     const questionNo = startIndex + localIndex + 1;
     const questionBody = getQuestionBodyText(item);
+    const replacementParts = isReplacement ? buildReplacementQuestionParts(item) : null;
+    const hasReplacementWord = Boolean(replacementParts?.underlinedWord);
     const sourceExamShortLabel = getShortSourceExamLabel(item.sourceExamName);
 
     const block = createEl("section", {
@@ -2793,38 +2970,43 @@ function createQuestionPdfPage(pageItems, startIndex, settings, meta) {
       pageBreakInside: "avoid",
     });
 
-    const metaLine = createEl("div", {
-      marginBottom: "4px",
-      display: "flex",
-      alignItems: "center",
-      justifyContent: "space-between",
-      gap: "8px",
-      color: "#1e3a8a",
-      fontSize: `${Math.max(8, settings.questionFontSize - 0.2)}px`,
-      fontWeight: "900",
-      lineHeight: "1.15",
-    });
-
-    metaLine.appendChild(createEl("span", {
-      minWidth: "0",
-      overflow: "hidden",
-      textOverflow: "ellipsis",
-      whiteSpace: "nowrap",
-    }, `${questionNo}. ${settings.subTitle || "다음 글의 빈칸에 들어갈 말로 가장 적절한 것을 고르시오."}`));
-
-    if (sourceExamShortLabel) {
-      metaLine.appendChild(createEl("span", {
+    if (!isReplacement) {
+      const metaLine = createEl("div", {
+        marginBottom: "4px",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: "8px",
         color: "#1e3a8a",
-        fontSize: "8px",
+        fontSize: `${Math.max(8, settings.questionFontSize - 0.2)}px`,
         fontWeight: "900",
+        lineHeight: "1.15",
+      });
+
+      metaLine.appendChild(createEl("span", {
+        minWidth: "0",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
         whiteSpace: "nowrap",
-      }, `[${sourceExamShortLabel}]`));
+      }, isWordBank
+        ? `${questionNo}.`
+        : `${questionNo}. ${settings.subTitle || "다음 글의 빈칸에 들어갈 말로 가장 적절한 것을 고르시오."}`
+      ));
+
+      if (sourceExamShortLabel) {
+        metaLine.appendChild(createEl("span", {
+          color: "#1e3a8a",
+          fontSize: "8px",
+          fontWeight: "900",
+          whiteSpace: "nowrap",
+        }, `[${sourceExamShortLabel}]`));
+      }
+
+      block.appendChild(metaLine);
     }
 
-    block.appendChild(metaLine);
-
     const context = createEl("p", {
-      margin: "0 0 5px",
+      margin: isWordBank ? "0" : "0 0 5px",
       padding: "6px 8px",
       border: "1px solid #e2e8f0",
       borderRadius: "8px",
@@ -2835,24 +3017,66 @@ function createQuestionPdfPage(pageItems, startIndex, settings, meta) {
       whiteSpace: "pre-wrap",
       overflowWrap: "break-word",
       wordBreak: "keep-all",
-    }, questionBody);
+    });
+
+    if (isReplacement && hasReplacementWord) {
+      appendReplacementQuestionParts(context, replacementParts);
+    } else {
+      context.appendChild(document.createTextNode(questionBody));
+    }
+
     block.appendChild(context);
 
-    const options = createEl("div", {
-      display: "grid",
-      gridTemplateColumns: "1fr 1fr",
-      gap: "2px 12px",
-      fontSize: `${Math.max(7.8, settings.questionFontSize - 0.3)}px`,
-      lineHeight: "1.15",
-      fontWeight: "850",
-      color: "#334155",
-    });
+    if (isReplacement) {
+      const replacementGuideLine = createEl("div", {
+        margin: "0 0 5px",
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        gap: "8px",
+        color: "#1e3a8a",
+        fontSize: `${Math.max(7.8, settings.questionFontSize - 0.4)}px`,
+        fontWeight: "900",
+        lineHeight: "1.2",
+      });
 
-    (item.options || []).slice(0, 4).forEach((option, optionIndex) => {
-      options.appendChild(createEl("div", {}, `${toCircleNumber(optionIndex + 1)} ${option}`));
-    });
+      replacementGuideLine.appendChild(createEl("span", {
+        minWidth: "0",
+        overflow: "hidden",
+        textOverflow: "ellipsis",
+        whiteSpace: "nowrap",
+      }, `${questionNo}. ${getReplacementGuideText()}`));
 
-    block.appendChild(options);
+      if (sourceExamShortLabel) {
+        replacementGuideLine.appendChild(createEl("span", {
+          color: "#1e3a8a",
+          fontSize: "8px",
+          fontWeight: "900",
+          whiteSpace: "nowrap",
+        }, `[${sourceExamShortLabel}]`));
+      }
+
+      block.appendChild(replacementGuideLine);
+    }
+
+    if (!isWordBank) {
+      const options = createEl("div", {
+        display: "grid",
+        gridTemplateColumns: "1fr 1fr",
+        gap: "2px 12px",
+        fontSize: `${Math.max(7.8, settings.questionFontSize - 0.3)}px`,
+        lineHeight: "1.15",
+        fontWeight: "850",
+        color: "#334155",
+      });
+
+      (item.options || []).slice(0, 4).forEach((option, optionIndex) => {
+        options.appendChild(createEl("div", {}, `${toCircleNumber(optionIndex + 1)} ${option}`));
+      });
+
+      block.appendChild(options);
+    }
+
     content.appendChild(block);
   });
 
@@ -2861,7 +3085,9 @@ function createQuestionPdfPage(pageItems, startIndex, settings, meta) {
   return page;
 }
 
-function createAnswerPdfPage(pageItems, startIndex, settings, meta) {
+function createAnswerPdfPage(pageItems, startIndex, settings, meta, wordBankOptions = []) {
+  const isWordBank = settings?.questionOutputType === "wordBank";
+
   const page = createEl("div", {
     width: "794px",
     minHeight: "1123px",
@@ -2883,7 +3109,9 @@ function createAnswerPdfPage(pageItems, startIndex, settings, meta) {
   pageItems.forEach((item, localIndex) => {
     const questionNo = startIndex + localIndex + 1;
     const answerIndex = item.answerIndex ?? 0;
-    const answerNo = toCircleNumber(answerIndex + 1);
+    const answerNo = isWordBank
+      ? getWordBankAnswerNumber(item, wordBankOptions)
+      : toCircleNumber(answerIndex + 1);
     const answerWord = item.answerWord || item.word;
     const answerMeaning = item.answerMeaning || item.meaning;
     const sourceExamName = String(item.sourceExamName || "").trim();
@@ -2909,57 +3137,81 @@ function createAnswerPdfPage(pageItems, startIndex, settings, meta) {
       marginBottom: "5px",
     });
 
-    answerLine.appendChild(createEl("span", {}, `${questionNo}. 정답 ${answerNo} ${answerWord} / ${answerMeaning}`));
+    if (isWordBank) {
+      const answerText = [
+        answerNo ? `${answerNo} ${answerWord}` : answerWord,
+        settings.showMeaning && answerMeaning ? `- ${answerMeaning}` : "",
+      ].filter(Boolean).join(" ");
 
-    if (sourceExamName) {
-      answerLine.appendChild(createEl("span", {
-        color: "#1e3a8a",
-        fontSize: `${Math.max(8, settings.answerFontSize - 1)}px`,
-        fontWeight: "900",
-        whiteSpace: "nowrap",
-      }, `[${sourceExamName}]`));
+      answerLine.appendChild(createEl("span", {}, `${questionNo}. ${answerText}`));
+
+      const sourceParts = [];
+      if (settings.showAnswerSource && sourceExamName) sourceParts.push(`[${sourceExamName}]`);
+      if (settings.showAnswerPageNo && item.pageNo) sourceParts.push(`PDF p.${item.pageNo}`);
+
+      if (sourceParts.length) {
+        answerLine.appendChild(createEl("span", {
+          color: "#1e3a8a",
+          fontSize: `${Math.max(8, settings.answerFontSize - 1)}px`,
+          fontWeight: "900",
+          whiteSpace: "nowrap",
+        }, sourceParts.join(" · ")));
+      }
+    } else {
+      answerLine.appendChild(createEl("span", {}, `${questionNo}. 정답 ${answerNo} ${answerWord} / ${answerMeaning}`));
+
+      if (sourceExamName) {
+        answerLine.appendChild(createEl("span", {
+          color: "#1e3a8a",
+          fontSize: `${Math.max(8, settings.answerFontSize - 1)}px`,
+          fontWeight: "900",
+          whiteSpace: "nowrap",
+        }, `[${sourceExamName}]`));
+      }
     }
 
     block.appendChild(answerLine);
 
-    const optionMeaningRows = (item.options || []).slice(0, 4).map((option, optionIndex) => ({
-      option,
-      meaning: item.optionMeanings?.[optionIndex] || "",
-      isAnswer: optionIndex === answerIndex,
-      label: toCircleNumber(optionIndex + 1),
-    }));
+    if (!isWordBank) {
+      const optionMeaningRows = (item.options || []).slice(0, 4).map((option, optionIndex) => ({
+        option,
+        meaning: item.optionMeanings?.[optionIndex] || "",
+        isAnswer: optionIndex === answerIndex,
+        label: toCircleNumber(optionIndex + 1),
+      }));
 
-    if (optionMeaningRows.length) {
-      const optionBox = createEl("div", {
-        marginTop: "5px",
-        marginBottom: item.translation ? "6px" : "0",
-        padding: "7px 8px",
-        borderRadius: "8px",
-        backgroundColor: "#ffffff",
-        border: "1px solid #e2e8f0",
-      });
-
-      optionBox.appendChild(createEl("div", {
-        marginBottom: "4px",
-        color: "#475569",
-        fontSize: `${Math.max(8, settings.answerFontSize - 1)}px`,
-        fontWeight: "900",
-      }, "보기 뜻"));
-
-      optionMeaningRows.forEach((row) => {
-        const optionText = `${row.label} ${row.option}${row.meaning ? ` / ${row.meaning}` : ""}`;
+      if (optionMeaningRows.length) {
+        const optionBox = createEl("div", {
+          marginTop: "5px",
+          marginBottom: item.translation ? "6px" : "0",
+          padding: "7px 8px",
+          borderRadius: "8px",
+          backgroundColor: "#ffffff",
+          border: "1px solid #e2e8f0",
+        });
 
         optionBox.appendChild(createEl("div", {
-          marginTop: "2px",
-          color: row.isAnswer ? "#1e3a8a" : "#b45353",
-          backgroundColor: row.isAnswer ? "#eff6ff" : "#fff1f2",
-          borderRadius: "6px",
-          padding: "2px 5px",
-          fontWeight: row.isAnswer ? "900" : "800",
-        }, optionText));
-      });
+          marginBottom: "4px",
+          color: "#475569",
+          fontSize: `${Math.max(8, settings.answerFontSize - 1)}px`,
+          fontWeight: "900",
+        }, "보기 뜻"));
 
-      block.appendChild(optionBox);
+        optionMeaningRows.forEach((row) => {
+          const optionText = `${row.label} ${row.option}${row.meaning ? ` / ${row.meaning}` : ""}`;
+
+          optionBox.appendChild(createEl("div", {
+            marginTop: "2px",
+            color: row.isAnswer ? "#1e3a8a" : "#b45353",
+            backgroundColor: row.isAnswer ? "#eff6ff" : "#fff1f2",
+            borderRadius: "6px",
+            padding: "2px 5px",
+            fontWeight: row.isAnswer ? "900" : "800",
+          }, optionText));
+        });
+
+        block.appendChild(optionBox);
+      }
     }
 
     if (settings.showTranslation && item.translation) {
@@ -3049,19 +3301,28 @@ async function exportCandidatesPdf({
     throw new Error(type === "answer" ? "정답지로 만들 사용 후보가 없습니다." : "문제지로 만들 사용 후보가 없습니다.");
   }
 
-  const perPage = type === "answer" ? 5 : 10;
+  const isWordBank = settings?.questionOutputType === "wordBank";
+  const wordBankOptions = isWordBank ? buildWordBankOptionsFromCandidates(printable) : [];
+
+  const resolvedSettings = isWordBank && type === "answer" && settings.answerTitle === DEFAULT_EXPORT_SETTINGS.answerTitle
+    ? { ...settings, answerTitle: "기출문맥 보기 선택형 정답지" }
+    : settings;
+
+  const perPage = type === "answer"
+    ? (isWordBank ? 10 : 5)
+    : 10;
 
   const pages = [];
   for (let i = 0; i < printable.length; i += perPage) {
     const pageItems = printable.slice(i, i + perPage);
     const page = type === "answer"
-      ? createAnswerPdfPage(pageItems, i, settings, meta)
-      : createQuestionPdfPage(pageItems, i, settings, meta);
+      ? createAnswerPdfPage(pageItems, i, resolvedSettings, meta, wordBankOptions)
+      : createQuestionPdfPage(pageItems, i, resolvedSettings, meta, wordBankOptions);
 
     pages.push(page);
   }
 
-  const printTitle = type === "answer" ? settings.answerTitle : settings.title;
+  const printTitle = type === "answer" ? resolvedSettings.answerTitle : resolvedSettings.title;
   const printWindow = window.open("", "_blank", "width=900,height=1000");
 
   if (!printWindow) {
@@ -4362,6 +4623,15 @@ function GenerateStep({
   setBulkSourceExamName,
   applyBulkSourceExamName,
 }) {
+  const previewWordBankOptions = useMemo(() => {
+    return buildWordBankOptionsFromCandidates(printableCandidates);
+  }, [printableCandidates]);
+
+  const questionOutputType = settings.questionOutputType || "multipleChoice";
+  const isWordBankOutput = questionOutputType === "wordBank";
+  const isReplacementOutput = questionOutputType === "replacement" || questionOutputType === "contextReplacement";
+  const isMultipleChoiceOutput = !isWordBankOutput && !isReplacementOutput;
+
   const limitedMessage = settings.questionCountMode !== "all" && printableCandidates.length < allPrintableCount
     ? `${allPrintableCount.toLocaleString()}개 중 ${printableCandidates.length.toLocaleString()}개만 생성됩니다.`
     : allPrintableCount < (Number(settings.questionCount) || 0) && settings.questionCountMode !== "all"
@@ -4400,6 +4670,51 @@ function GenerateStep({
         </div>
 
         <div className="space-y-4">
+          <div>
+            <p className="mb-2 text-xs font-black text-slate-500">문제 유형</p>
+            <div className="grid grid-cols-3 gap-2">
+              <button
+                type="button"
+                onClick={() => updateSetting("questionOutputType", "multipleChoice")}
+                className={cx(
+                  "rounded-xl border px-3 py-3 text-sm font-black transition-all",
+                  isMultipleChoiceOutput
+                    ? "border-blue-500 bg-blue-50 text-blue-700 shadow-sm"
+                    : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                )}
+              >
+                4지선다형
+                <span className="mt-1 block text-[11px] font-bold opacity-80">각 문항별 보기</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => updateSetting("questionOutputType", "wordBank")}
+                className={cx(
+                  "rounded-xl border px-3 py-3 text-sm font-black transition-all",
+                  isWordBankOutput
+                    ? "border-purple-500 bg-purple-50 text-purple-700 shadow-sm"
+                    : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                )}
+              >
+                보기 선택형
+                <span className="mt-1 block text-[11px] font-bold opacity-80">상단 공통 보기</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => updateSetting("questionOutputType", "replacement")}
+                className={cx(
+                  "rounded-xl border px-3 py-3 text-sm font-black transition-all",
+                  isReplacementOutput
+                    ? "border-emerald-500 bg-emerald-50 text-emerald-700 shadow-sm"
+                    : "border-slate-200 bg-white text-slate-600 hover:bg-slate-50"
+                )}
+              >
+                문맥 교체형
+                <span className="mt-1 block text-[11px] font-bold opacity-80">밑줄 단어 교체</span>
+              </button>
+            </div>
+          </div>
+
           <TextInput label="문제지 제목" value={settings.title} onChange={(value) => updateSetting("title", value)} />
           <TextInput label="문제지 상단 표시명" value={settings.testSourceLabel} onChange={(value) => updateSetting("testSourceLabel", value)} placeholder="예: 국민대 기출 / MVP 예문" />
           <TextInput label="지시문" value={settings.subTitle} onChange={(value) => updateSetting("subTitle", value)} />
@@ -4499,6 +4814,92 @@ function GenerateStep({
         {!printableCandidates.length ? (
           <div className="flex min-h-[420px] items-center justify-center rounded-2xl border border-dashed border-slate-300 text-sm font-bold text-slate-500">
             문제지로 만들 수 있는 사용 후보가 없습니다.
+          </div>
+        ) : isWordBankOutput ? (
+          <div className="max-h-[760px] overflow-auto pr-2">
+            <div className="mb-4 rounded-2xl border border-purple-100 bg-purple-50 p-4">
+              <p className="font-black text-purple-800">{getWordBankGuideText()}</p>
+              <div className="mt-3 grid grid-cols-5 gap-2 text-sm font-black text-purple-900">
+                {previewWordBankOptions.map((word, index) => (
+                  <p key={`${word}-${index}`} className="truncate rounded-lg bg-white px-2 py-1">
+                    {toCircleNumber(index + 1)} {word}
+                  </p>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-4">
+              {printableCandidates.map((item, index) => (
+                <div key={item.id} className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <p className="font-black text-blue-700">{index + 1}.</p>
+                    {item.sourceExamName ? (
+                      <p className="text-xs font-black text-blue-700">[{getShortSourceExamLabel(item.sourceExamName)}]</p>
+                    ) : null}
+                  </div>
+                  <div className="mt-2 grid grid-cols-[120px_1fr] items-center gap-2">
+                    <p className="text-xs font-black text-slate-500">출제 학교</p>
+                    <input
+                      type="text"
+                      value={item.sourceExamName || ""}
+                      onChange={(event) => updateCandidateSourceExamName(item.id, event.target.value)}
+                      placeholder="예: 2024학년도 한양대"
+                      className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold outline-none focus:border-blue-400"
+                    />
+                  </div>
+                  <p
+                    className="mt-3 whitespace-pre-wrap break-words rounded-xl bg-white p-3 text-sm font-semibold leading-6 text-slate-800"
+                    style={{ wordBreak: "keep-all" }}
+                  >
+                    {getQuestionBodyText(item)}
+                  </p>
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : isReplacementOutput ? (
+          <div className="max-h-[760px] space-y-4 overflow-auto pr-2">
+            {printableCandidates.map((item, index) => {
+              const replacementParts = buildReplacementQuestionParts(item);
+              const hasReplacementWord = Boolean(replacementParts.underlinedWord);
+
+              return (
+                <div key={item.id} className="rounded-2xl border border-slate-200 bg-slate-50 p-4">
+                  <div className="flex items-center justify-between gap-3">
+                    <p className="font-black text-blue-700">{index + 1}.</p>
+                    {item.sourceExamName ? (
+                      <p className="text-xs font-black text-blue-700">[{getShortSourceExamLabel(item.sourceExamName)}]</p>
+                    ) : null}
+                  </div>
+                  <div className="mt-2 grid grid-cols-[120px_1fr] items-center gap-2">
+                    <p className="text-xs font-black text-slate-500">출제 학교</p>
+                    <input
+                      type="text"
+                      value={item.sourceExamName || ""}
+                      onChange={(event) => updateCandidateSourceExamName(item.id, event.target.value)}
+                      placeholder="예: 2024학년도 한양대"
+                      className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-bold outline-none focus:border-blue-400"
+                    />
+                  </div>
+                  <p
+                    className="mt-3 whitespace-pre-wrap break-words rounded-xl bg-white p-3 text-sm font-semibold leading-6 text-slate-800"
+                    style={{ wordBreak: "keep-all" }}
+                  >
+                    {hasReplacementWord ? <ReplacementQuestionText candidate={item} /> : getQuestionBodyText(item)}
+                  </p>
+                  {hasReplacementWord ? (
+                    <p className="mt-2 text-sm font-black text-blue-700">
+                      {getReplacementGuideText()}
+                    </p>
+                  ) : null}
+                  <div className="mt-3 grid grid-cols-2 gap-2 text-sm font-bold text-slate-700">
+                    {(item.options || []).slice(0, 4).map((option, optionIndex) => (
+                      <p key={`${item.id}-${optionIndex}`}>{toCircleNumber(optionIndex + 1)} {option}</p>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
           </div>
         ) : (
           <div className="max-h-[760px] space-y-4 overflow-auto pr-2">

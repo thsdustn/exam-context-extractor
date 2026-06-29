@@ -2318,12 +2318,58 @@ function createWordBankOptionsBox(wordBankOptions = [], settings = {}, mode = "q
 }
 
 function getReplacementWrongWord(candidate) {
-  const answerKey = normalizeEnglishWord(candidate?.answerWord || candidate?.word);
+  const answerWord = candidate?.answerWord || candidate?.word || "";
+  const excludedKeys = new Set(
+    [
+      answerWord,
+      candidate?.word,
+      ...(Array.isArray(candidate?.options) ? candidate.options : []),
+    ]
+      .map((word) => normalizeEnglishWord(word))
+      .filter(Boolean)
+  );
 
-  return ((Array.isArray(candidate?.options) ? candidate.options : []).find((option) => {
-    const optionKey = normalizeEnglishWord(option);
-    return optionKey && optionKey !== answerKey;
-  }) || "").trim();
+  const replacementFallbackWords = [
+    ...(Array.isArray(SAMPLE_FALLBACK_WORDS) ? SAMPLE_FALLBACK_WORDS.map((item) => item.en) : []),
+    "rigid",
+    "obscure",
+    "hostile",
+    "partial",
+    "fragile",
+    "trivial",
+    "vague",
+    "fluent",
+    "neutral",
+    "severe",
+    "subtle",
+    "remote",
+    "passive",
+    "urgent",
+    "minor",
+    "formal",
+    "latent",
+    "random",
+    "literal",
+    "hostile",
+  ];
+
+  const seen = new Set();
+
+  const candidates = replacementFallbackWords
+    .map((word) => String(word || "").trim())
+    .filter((word) => {
+      const key = normalizeEnglishWord(word);
+      if (!key || excludedKeys.has(key) || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .map((word) => ({
+      word,
+      score: getSpellingSimilarityScore(answerWord, word, "hard"),
+    }))
+    .sort((a, b) => b.score - a.score || a.word.localeCompare(b.word));
+
+  return candidates[0]?.word || "";
 }
 
 function getReplacementGuideText() {

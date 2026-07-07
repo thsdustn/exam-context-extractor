@@ -3152,6 +3152,60 @@ function createAnswerPdfPage(pageItems, startIndex, settings, meta, wordBankOpti
     gap: `${settings.answerItemGap}px`,
   });
 
+  const appendOriginalContextWithUnderline = (parent, originalContextText, answerWord) => {
+    const wrapper = createEl("div", {
+      marginTop: "4px",
+      color: "#92400e",
+      fontWeight: "800",
+      wordBreak: "break-word",
+      overflowWrap: "anywhere",
+    });
+
+    wrapper.appendChild(document.createTextNode("원문: "));
+
+    const regex = getTargetWordFormRegex(answerWord, "gi");
+    const sourceText = String(originalContextText || "");
+
+    if (!regex) {
+      wrapper.appendChild(document.createTextNode(sourceText));
+      parent.appendChild(wrapper);
+      return;
+    }
+
+    let lastIndex = 0;
+    let hasMatch = false;
+
+    sourceText.replace(regex, (matchedText, offset) => {
+      hasMatch = true;
+
+      if (offset > lastIndex) {
+        wrapper.appendChild(document.createTextNode(sourceText.slice(lastIndex, offset)));
+      }
+
+      wrapper.appendChild(createEl("span", {
+        color: "#92400e",
+        fontWeight: "900",
+        borderBottom: "1.8px solid #92400e",
+        paddingBottom: "1px",
+      }, matchedText));
+
+      lastIndex = offset + matchedText.length;
+      return matchedText;
+    });
+
+    if (!hasMatch) {
+      wrapper.appendChild(document.createTextNode(sourceText));
+      parent.appendChild(wrapper);
+      return;
+    }
+
+    if (lastIndex < sourceText.length) {
+      wrapper.appendChild(document.createTextNode(sourceText.slice(lastIndex)));
+    }
+
+    parent.appendChild(wrapper);
+  };
+
   pageItems.forEach((item, localIndex) => {
     const questionNo = startIndex + localIndex + 1;
     const answerIndex = item.answerIndex ?? 0;
@@ -3161,6 +3215,7 @@ function createAnswerPdfPage(pageItems, startIndex, settings, meta, wordBankOpti
     const answerWord = item.answerWord || item.word;
     const answerMeaning = item.answerMeaning || item.meaning;
     const sourceExamName = String(item.sourceExamName || "").trim();
+    const originalContextText = cleanPdfText(item.exampleSentence || item.targetSentence || item.contextText || "");
 
     const block = createEl("section", {
       padding: "9px 11px",
@@ -3229,7 +3284,7 @@ function createAnswerPdfPage(pageItems, startIndex, settings, meta, wordBankOpti
       if (optionMeaningRows.length) {
         const optionBox = createEl("div", {
           marginTop: "5px",
-          marginBottom: item.translation ? "6px" : "0",
+          marginBottom: originalContextText || item.translation ? "6px" : "0",
           padding: "7px 8px",
           borderRadius: "8px",
           backgroundColor: "#ffffff",
@@ -3258,6 +3313,10 @@ function createAnswerPdfPage(pageItems, startIndex, settings, meta, wordBankOpti
 
         block.appendChild(optionBox);
       }
+    }
+
+    if (originalContextText) {
+      appendOriginalContextWithUnderline(block, originalContextText, answerWord);
     }
 
     if (settings.showTranslation && item.translation) {

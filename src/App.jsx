@@ -2069,6 +2069,27 @@ function extractMvpCandidatesFromPages({
   return candidates.sort((a, b) => a.no - b.no || b.score - a.score || a.pageNo - b.pageNo);
 }
 
+// 딜레이 수정: 보기(오답)는 후보마다 한 번만 만들어 저장 (같은 후보·난이도·단어장이면 다시 쓰기)
+// 단어장(allWords)이 바뀌면 새로 · "쉬움"은 선택한 DAY 단어(dayWords)에서 고르므로 DAY가 바뀌면 새로
+const OPTION_CACHE = new WeakMap();
+
+function getCachedOptions(candidate, word, dayWords, allWords, difficulty = "normal") {
+  const fullWords = Array.isArray(allWords) && allWords.length ? allWords : dayWords;
+  const scope = difficulty === "easy" ? dayWords : fullWords;
+
+  if (!scope || typeof scope !== "object") return buildOptions(word, dayWords, allWords, difficulty);
+
+  let cache = OPTION_CACHE.get(scope);
+  if (!cache) {
+    cache = new Map();
+    OPTION_CACHE.set(scope, cache);
+  }
+
+  const key = `${difficulty}|${candidate?.id || ""}|${normalizeEnglishWord(word.en)}`;
+  if (!cache.has(key)) cache.set(key, buildOptions(word, dayWords, allWords, difficulty));
+  return cache.get(key);
+}
+
 function normalizeCandidateQuestion(candidate, dayWords, allWords, difficulty = "normal") {
   if (!candidate) return null;
 
@@ -2084,12 +2105,13 @@ function normalizeCandidateQuestion(candidate, dayWords, allWords, difficulty = 
   const contextText = rawContextText;
   const sentences = splitSentences(contextText);
   const targetSentence = findTargetSentence(sentences, word.en);
-  const optionResult = buildOptions(word, dayWords, allWords, difficulty);
 
   let nextOptions = Array.isArray(candidate.options) ? candidate.options.filter(Boolean).slice(0, 4) : [];
   let nextAnswerIndex = Number.isInteger(candidate.answerIndex) ? candidate.answerIndex : -1;
 
   if (!nextOptions.length || nextOptions.length < 4) {
+    // 딜레이 수정: 저장된 보기가 없을 때만 만들고, 만든 보기는 저장해서 다시 사용
+    const optionResult = getCachedOptions(candidate, word, dayWords, allWords, difficulty);
     nextOptions = optionResult.options.map((item) => item.en);
     nextAnswerIndex = optionResult.answerIndex;
   }
@@ -2885,12 +2907,45 @@ function saveCandidatesToExcel({ candidates, vocabWorkbook, vocabSheetName, voca
   XLSX.writeFile(workbook, `${baseName}_누적문제은행.xlsx`);
 }
 
+// 딜레이 수정: 원문 미리보기 PDF는 한 번만 열어 두고 페이지만 그림 · 파일이 바뀌면 이전 문서를 닫아 메모리 비움
+// 같은 페이지·같은 배율은 그린 그림을 기억해 두었다가 바로 보여 줌 (최근 40장까지)
+const PDF_PREVIEW_CACHE = { file: null, doc: null, images: new Map() };
+const PDF_PREVIEW_IMAGE_MAX = 40;
+
+function getPreviewPdfDocument(file) {
+  if (PDF_PREVIEW_CACHE.file === file && PDF_PREVIEW_CACHE.doc) return PDF_PREVIEW_CACHE.doc;
+
+  const oldDoc = PDF_PREVIEW_CACHE.doc;
+  const docPromise = (async () => {
+    const buffer = await file.arrayBuffer();
+    return pdfjsLib.getDocument({ data: buffer }).promise;
+  })();
+
+  PDF_PREVIEW_CACHE.file = file;
+  PDF_PREVIEW_CACHE.doc = docPromise;
+  PDF_PREVIEW_CACHE.images = new Map();
+
+  docPromise.catch(() => {
+    if (PDF_PREVIEW_CACHE.doc === docPromise) {
+      PDF_PREVIEW_CACHE.file = null;
+      PDF_PREVIEW_CACHE.doc = null;
+    }
+  });
+
+  if (oldDoc) oldDoc.then((doc) => doc.destroy()).catch(() => {});
+
+  return docPromise;
+}
+
 async function renderPdfPageToDataUrl(file, pageNo, scale = 1.25) {
   if (!file || !pageNo) return "";
 
-  const buffer = await file.arrayBuffer();
-  const pdf = await pdfjsLib.getDocument({ data: buffer }).promise;
+  const pdf = await getPreviewPdfDocument(file);
   const safePageNo = Math.max(1, Math.min(Number(pageNo) || 1, pdf.numPages));
+  const imageKey = `${safePageNo}|${scale}`;
+  const images = PDF_PREVIEW_CACHE.file === file ? PDF_PREVIEW_CACHE.images : null;
+
+  if (images && images.has(imageKey)) return images.get(imageKey);
   const page = await pdf.getPage(safePageNo);
   const viewport = page.getViewport({ scale });
   const canvas = document.createElement("canvas");
@@ -2904,7 +2959,14 @@ async function renderPdfPageToDataUrl(file, pageNo, scale = 1.25) {
     viewport,
   }).promise;
 
-  return canvas.toDataURL("image/png");
+  const dataUrl = canvas.toDataURL("image/png");
+
+  if (images && PDF_PREVIEW_CACHE.images === images) {
+    images.set(imageKey, dataUrl);
+    if (images.size > PDF_PREVIEW_IMAGE_MAX) images.delete(images.keys().next().value);
+  }
+
+  return dataUrl;
 }
 
 function truncateText(value, maxLength) {
@@ -3604,9 +3666,12 @@ export default function ExamContextExtractorPanel() {
 
   const selectedCount = candidates.filter((item) => item.selected && !item.excluded).length;
   const excludedCount = candidates.filter((item) => item.excluded || !item.selected).length;
-  const notReadyCount = candidates
-    .map((item) => normalizeCandidateQuestion(item, selectedDayWords, words, difficulty))
-    .filter((item) => item.selected && !item.excluded && !item.problemReady).length;
+  // 딜레이 수정: 후보·DAY·단어장·난이도가 바뀔 때만 다시 계산 (탭·버튼·출력 설정·글자 입력 때는 저장된 값 사용)
+  const notReadyCount = useMemo(() => {
+    return candidates
+      .map((item) => normalizeCandidateQuestion(item, selectedDayWords, words, difficulty))
+      .filter((item) => item.selected && !item.excluded && !item.problemReady).length;
+  }, [candidates, selectedDayWords, words, difficulty]);
 
   const currentSourceMeta = SOURCE_MODES.find((item) => item.id === sourceMode) || SOURCE_MODES[0];
 

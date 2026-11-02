@@ -725,9 +725,19 @@ function buildOptions(answerWord, dayWords, allWords, difficulty = "normal") {
   };
 }
 
+// 엑셀 내보내기 오류("Invalid array length") 수정: 원본 테마(theme1.xml)는 버리고 기본 테마로 저장
+// 한글 테마 이름("Office 테마")이 내보낼 때마다 깨지며 계속 커지던 문제 · 셀 값·열 너비·행 순서는 그대로
+function dropWorkbookThemeRaw(workbook) {
+  if (workbook && workbook.Themes && typeof workbook.Themes === "object") {
+    delete workbook.Themes.raw;
+  }
+
+  return workbook;
+}
+
 async function readExcelVocabulary(file) {
   const buffer = await file.arrayBuffer();
-  const workbook = XLSX.read(buffer, { type: "array", cellStyles: true });
+  const workbook = dropWorkbookThemeRaw(XLSX.read(buffer, { type: "array", cellStyles: true }));
   const firstSheetName = workbook.SheetNames[0];
 
   if (!firstSheetName) {
@@ -754,7 +764,7 @@ async function readExcelVocabulary(file) {
 
 function cloneWorkbook(workbook) {
   const arrayBuffer = XLSX.write(workbook, { bookType: "xlsx", type: "array" });
-  return XLSX.read(arrayBuffer, { type: "array", cellStyles: true });
+  return dropWorkbookThemeRaw(XLSX.read(arrayBuffer, { type: "array", cellStyles: true }));
 }
 
 function getSafeFileBaseName(fileName, fallback = "MVP1") {

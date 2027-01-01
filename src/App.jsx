@@ -26,7 +26,8 @@
 // import ExamContextExtractorPanel from "./ExamContextExtractorPanel";
 // <ExamContextExtractorPanel />
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Check,
   ChevronLeft,
@@ -278,13 +279,19 @@ function getExcelHeaderInfo(rows) {
 }
 
 function getExcelCell(row, headerMap, headerNames, fallbackIndex) {
+  let hasHeader = false;
+
   for (const name of headerNames) {
     const key = normalizeExcelHeader(name);
     if (headerMap.has(key)) {
+      hasHeader = true;
       const value = row[headerMap.get(key)];
       if (value !== undefined && value !== null && value !== "") return value;
     }
   }
+
+  // 제목이 있는 칸이 비어 있으면 옆 칸의 값을 대신 읽지 않는다.
+  if (hasHeader) return "";
 
   if (Number.isInteger(fallbackIndex)) {
     return row[fallbackIndex];
@@ -3540,7 +3547,1658 @@ function downloadCandidatesAsTxt(candidates, dayWords, allWords, difficulty) {
   URL.revokeObjectURL(url);
 }
 
+// ─────────────────────────────────────────────
+// 새 방식 v2.0 : 예문 엑셀 하나로 시험지와 정답지를 만든다. (PDF를 쓰지 않는다)
+// 아래 이름은 모두 Sheet로 시작하고, 이전 방식의 코드와 섞이지 않는다.
+// ─────────────────────────────────────────────
+const SHEET_TYPES = [
+  { id: "choice", label: "4지선다형" },
+  { id: "bank", label: "보기 선택형" },
+  { id: "replace", label: "문맥 교체형" },
+];
+const SHEET_LEVELS = [
+  ["easy", "쉬움"],
+  ["normal", "보통"],
+  ["hard", "어려움"],
+  ["extreme", "최고난도"],
+];
+const SHEET_SORTS = [
+  ["day", "DAY 순"],
+  ["star", "중요도 순"],
+  ["count", "기출 많은 순"],
+  ["recent", "최근 기출 순"],
+  ["abc", "알파벳 순"],
+];
+const SHEET_PAGE_MAX = 10;
+const SHEET_BANK_EXTRA = 5;
+const SHEET_TYPE_MAX = 200;
+const SHEET_PLAN_MAX = 20;
+const SHEET_ANSWER_PAGE_MAX = 30;
+const SHEET_WIDTH = 794;
+const SHEET_HEIGHT = 1123;
+const SHEET_FONT = 'Pretendard, "Noto Sans KR", "Malgun Gothic", Arial, sans-serif';
+const SHEET_EMPTY_COUNTS = { choice: 0, bank: 0, replace: 0 };
+const SHEET_DEFAULT_COND = { days: [], from: 1, to: 50, stars: [], examOnly: false, yearFrom: 0, yearTo: 0, schools: [], minCount: 1, level: "normal" };
+const SHEET_DEFAULT_SETTINGS = {
+  title: "예문 빈칸 테스트",
+  answerTitle: "예문 빈칸 테스트 정답지",
+  answerPages: 0,
+  wrongMode: "word",
+  showName: true,
+  showScore: true,
+  showStar: false,
+  showExam: false,
+  showDate: true,
+  showDay: true,
+  showCount: true,
+  answerStar: true,
+  answerExam: true,
+  answerTranslation: true,
+  fit: false,
+  testSize: 13.5,
+  testFitSize: null,
+  testLine: 1.4,
+  answerSize: 12.5,
+  answerFitSize: null,
+  answerLine: 1.5,
+};
+const SHEET_COLUMNS = {
+  no: ["번호", "No", "no."],
+  day: ["DAY"],
+  en: ["단어", "영단어", "영어", "word"],
+  ko: ["뜻", "의미", "한국어", "meaning"],
+  ex: ["예문", "example"],
+  tr: ["해석", "예문 해석", "translation"],
+  star: ["중요도", "별"],
+  src: ["출제 학교", "출제 정보", "출제 학교/시험명", "기출"],
+};
+const SHEET_COLUMN_LABELS = { no: "번호", day: "DAY", en: "단어", ko: "뜻", ex: "예문", tr: "해석" };
+
+// ── 엑셀 읽기 ──
+function findSheetColumns(rows) {
+  for (let index = 0; index < Math.min(rows.length, 30); index += 1) {
+    const cells = (Array.isArray(rows[index]) ? rows[index] : []).map(normalizeExcelHeader);
+    const columns = {};
+    Object.entries(SHEET_COLUMNS).forEach(([key, names]) => {
+      const found = names.map((name) => cells.indexOf(normalizeExcelHeader(name))).find((position) => position >= 0);
+      if (found !== undefined) columns[key] = found;
+    });
+    if (columns.en !== undefined && columns.ko !== undefined) return { index, columns };
+  }
+  return null;
+}
+
+// 엑셀에 "of land"가 "ofland"처럼 붙어 있는 것을 띄어 준다. (ofl로 시작하는 영어 단어는 없다)
+function splitSheetLines(value, isEnglish) {
+  return String(value || "")
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+/g, " ").trim())
+    .map((line) => (isEnglish ? line.replace(/\b([Oo]f)(?=l[a-z])/g, "$1 ") : line))
+    .filter(Boolean);
+}
+
+function parseSheetSources(value) {
+  return String(value || "")
+    .split(/[\r\n,/;]+/)
+    .map((text) => text.trim())
+    .filter(Boolean)
+    .map((text) => {
+      const match = text.match(/^(.*?)\s*((?:19|20)\d{2})/);
+      return match ? [match[1].trim(), Number(match[2])] : [text, 0];
+    })
+    .filter(([school]) => school)
+    .sort((a, b) => b[1] - a[1]);
+}
+
+function parseSheetRows(rows) {
+  const header = findSheetColumns(rows);
+  if (!header) throw new Error("제목 줄을 찾을 수 없습니다. 번호, DAY, 단어, 뜻, 예문, 해석 칸이 있는지 확인해 주세요.");
+
+  const { index, columns } = header;
+  const missing = Object.keys(SHEET_COLUMN_LABELS).filter((key) => columns[key] === undefined);
+  if (missing.length) throw new Error(`엑셀에 ${missing.map((key) => SHEET_COLUMN_LABELS[key]).join(", ")} 칸이 없습니다.`);
+
+  const words = [];
+  const dayCounts = new Map();
+  let day = 1;
+  rows.slice(index + 1).forEach((row) => {
+    const read = (key) => (columns[key] === undefined ? "" : row?.[columns[key]] ?? "");
+    const en = String(read("en")).replace(/\s+/g, " ").trim();
+    const ko = String(read("ko")).replace(/\s+/g, " ").trim();
+    if (!en || !ko) return;
+    day = Number(String(read("day")).match(/\d+/)?.[0]) || day;
+    const pos = (dayCounts.get(day) || 0) + 1;
+    dayCounts.set(day, pos);
+    const starText = String(read("star"));
+    const star = (starText.match(/★/g) || []).length || Number(starText.match(/[1-3]/)?.[0]) || 0;
+    words.push({
+      i: words.length,
+      no: Number(String(read("no")).match(/\d+/)?.[0]) || words.length + 1,
+      day,
+      pos,
+      star: Math.min(3, star),
+      en,
+      ko,
+      ex: splitSheetLines(read("ex"), true),
+      tr: splitSheetLines(read("tr"), false),
+      src: parseSheetSources(read("src")),
+    });
+  });
+  if (!words.length) throw new Error("엑셀에서 단어를 찾지 못했습니다.");
+  return { words, hasStar: columns.star !== undefined, hasExam: columns.src !== undefined };
+}
+
+async function readSheetFile(file) {
+  const workbook = XLSX.read(await file.arrayBuffer(), { type: "array" });
+  const sheets = workbook.SheetNames.map((name) => XLSX.utils.sheet_to_json(workbook.Sheets[name], { header: 1, defval: "" }));
+  return { ...parseSheetRows(sheets.find((rows) => findSheetColumns(rows)) || sheets[0] || []), fileName: file.name };
+}
+
+function getSheetBookInfo(words) {
+  const days = [...new Set(words.map((word) => word.day))].sort((a, b) => a - b);
+  const schools = new Map();
+  let yearFrom = 9999;
+  let yearTo = 0;
+  words.forEach((word) => word.src.forEach(([school, year]) => {
+    schools.set(school, (schools.get(school) || 0) + 1);
+    if (year) {
+      yearFrom = Math.min(yearFrom, year);
+      yearTo = Math.max(yearTo, year);
+    }
+  }));
+  return {
+    days,
+    maxPos: words.reduce((max, word) => Math.max(max, word.pos), 1),
+    schools: [...schools].sort((a, b) => a[0].localeCompare(b[0], "ko")),
+    yearFrom: yearTo ? yearFrom : 0,
+    yearTo,
+  };
+}
+
+// ── 빈칸 만들기 ──
+// 불규칙하게 바뀌는 단어. 앞이 원형의 끝부분이고 뒤가 바뀐 모양이다. (withdraw는 draw로 찾는다)
+const SHEET_IRREGULAR_FORMS = Object.fromEntries(
+  ("arise:arose,arisen awake:awoke,awoken bear:bore,borne,born beat:beaten become:became begin:began,begun bend:bent beseech:besought bid:bade,bidden bind:bound bite:bit,bitten bleed:bled blow:blew,blown break:broke,broken breed:bred bring:brought build:built burn:burnt buy:bought catch:caught choose:chose,chosen cling:clung come:came creep:crept deal:dealt dig:dug do:did,done,does draw:drew,drawn drink:drank,drunk drive:drove,driven dwell:dwelt eat:ate,eaten fall:fell,fallen feed:fed feel:felt fight:fought find:found flee:fled fling:flung fly:flew,flown forbid:forbade,forbidden forget:forgot,forgotten freeze:froze,frozen get:got,gotten give:gave,given go:went,gone,goes grind:ground grow:grew,grown hang:hung have:had,has hear:heard hide:hid,hidden hold:held keep:kept kneel:knelt know:knew,known lade:laden lay:laid lead:led lean:leant leap:leapt leave:left lend:lent lie:lay,lain light:lit lose:lost make:made mean:meant meet:met mow:mown pay:paid rend:rent ride:rode,ridden ring:rang,rung rise:rose,risen run:ran sake:sook,saken say:said see:saw,seen seek:sought sell:sold send:sent sew:sewn shake:shook,shaken shear:shorn shine:shone shoot:shot show:shown shrink:shrank,shrunk,shrunken sing:sang,sung sink:sank,sunk,sunken sit:sat slay:slew,slain sleep:slept slide:slid sling:slung smite:smote,smitten sow:sown speak:spoke,spoken speed:sped spend:spent spin:spun spit:spat spring:sprang,sprung stand:stood steal:stole,stolen stick:stuck sting:stung stink:stank,stunk stride:strode,stridden strike:struck,stricken strive:strove,striven swear:swore,sworn sweep:swept swell:swollen swim:swam,swum swing:swung take:took,taken teach:taught tear:tore,torn tell:told think:thought throw:threw,thrown tread:trod,trodden wake:woke,woken wear:wore,worn weave:wove,woven weep:wept win:won wind:wound wring:wrung write:wrote,written " +
+    "f:ves fe:ves man:men foot:feet tooth:teeth goose:geese mouse:mice child:children person:people us:i um:a on:a a:ae is:es ex:ices ix:ices ie:ying y:ier,iest,ily le:ly e:er,est")
+    .split(" ")
+    .map((text) => {
+      const [base, forms] = text.split(":");
+      return [base, forms.split(",")];
+    })
+);
+
+// 글자 수를 바꾸지 않고 악센트·대문자·특수 기호만 맞춘다.
+function foldSheetText(text) {
+  return String(text || "")
+    .split("")
+    .map((letter) => letter.normalize("NFD")[0].toLowerCase())
+    .join("")
+    .replace(/[‐‑‒–—]/g, "-")
+    .replace(/[‘’]/g, "'");
+}
+
+function getSheetWordForms(base) {
+  const forms = new Set([base, ...(/[^a-z]/.test(base) ? [] : getWordForms(base)), `${base}s`, `${base}er`, `${base}est`, `${base}ly`]);
+  for (let size = 1; size <= base.length; size += 1) {
+    const changed = SHEET_IRREGULAR_FORMS[base.slice(-size)];
+    if (changed && !/[^a-z]/.test(base.slice(-size))) changed.forEach((form) => forms.add(base.slice(0, -size) + form));
+  }
+  if (/[aeiou][bdglmnprstz]$/.test(base)) ["ed", "ing", "er", "est"].forEach((ending) => forms.add(base + base.at(-1) + ending));
+  return [...forms];
+}
+
+function findSheetBlank(en, sentence) {
+  const base = foldSheetText(en).trim();
+  const text = foldSheetText(sentence);
+  const search = (forms) => {
+    const body = forms
+      .sort((a, b) => b.length - a.length)
+      .map((form) => form.split(/[-\s]+/).map(escapeRegex).join("[-\\s]+"))
+      .join("|");
+    return [...text.matchAll(new RegExp(`(^|[^a-z])(${body})(?![a-z])`, "g"))].map((match) => [match.index + match[1].length, match[2].length]);
+  };
+  let hits = search([base]);
+  const isBase = hits.length > 0;
+  if (!isBase) hits = search(getSheetWordForms(base));
+  if (!hits.length) return null;
+
+  const parts = [];
+  let last = 0;
+  hits.forEach(([start, size]) => {
+    if (start > last) parts.push({ text: sentence.slice(last, start) });
+    parts.push({ text: sentence.slice(start, start + size), hit: true, first: start === 0 });
+    last = start + size;
+  });
+  if (last < sentence.length) parts.push({ text: sentence.slice(last) });
+  return { parts, isBase };
+}
+
+const sheetBlankCache = new WeakMap();
+
+function getSheetBlanks(word) {
+  if (!sheetBlankCache.has(word)) sheetBlankCache.set(word, word.ex.map((sentence) => findSheetBlank(word.en, sentence)));
+  return sheetBlankCache.get(word);
+}
+
+const canMakeSheetBlank = (word) => getSheetBlanks(word).some(Boolean);
+const hasSheetBaseBlank = (word) => getSheetBlanks(word).some((blank) => blank?.isBase);
+
+// ── 오답 고르기 ──
+const SHEET_WORD_ENDINGS = ["iveness", "fulness", "ology", "itude", "atory", "uate", "matic", "ify", "ability", "ibility", "entiate", "ically", "ations", "iture", "ation", "ition", "ative", "ments", "ement", "worthy", "ment", "ness", "hood", "ship", "less", "some", "like", "ward", "down", "ance", "ence", "ancy", "ency", "able", "ible", "tion", "sion", "ious", "eous", "uous", "ical", "ally", "ized", "ised", "izing", "iate", "ize", "ise", "ing", "ion", "ity", "ive", "ous", "ful", "ism", "ist", "ant", "ent", "ary", "ory", "ry", "ial", "ual", "ate", "ed", "er", "or", "ly", "al", "ic", "es", "en", "th", "s", "y", "e", "i", "o", ""];
+const sheetStemCache = new Map();
+
+function getSheetStems(key) {
+  if (!sheetStemCache.has(key)) {
+    const strip = (value) => SHEET_WORD_ENDINGS.filter((ending) => value.endsWith(ending) && value.length - ending.length >= 3).map((ending) => (ending ? value.slice(0, -ending.length) : value));
+    sheetStemCache.set(key, new Set(strip(key).flatMap(strip).flatMap((stem) => [stem, stem.replace(/(.)\1$/, "$1")])));
+  }
+  return sheetStemCache.get(key);
+}
+
+// accomplish - accomplishment처럼 모양만 바뀐 단어인지 본다.
+function isSameSheetFamily(first, second) {
+  if (!first || !second || first[0] !== second[0]) return first === second;
+  if (Math.min(first.length, second.length) >= 5 && (first.startsWith(second) || second.startsWith(first))) return true;
+  const stems = getSheetStems(second);
+  for (const stem of getSheetStems(first)) if (stems.has(stem)) return true;
+  return false;
+}
+
+function getSheetPos(meaning) {
+  const found = String(meaning || "").match(/(?:^|[^a-z])(n|vt|vi|v|ad|adv|adj|a)\./gi) || [];
+  return new Set(found.map((text) => text.replace(/[^a-z]/gi, "").toLowerCase()).map((text) => (text.startsWith("v") ? "v" : text.startsWith("ad") && text !== "adj" ? "ad" : text[0])));
+}
+
+// 괄호 안 설명과 품사 표시를 뺀 뜻을 하나씩 나눈다.
+function getSheetMeanings(meaning) {
+  return String(meaning || "")
+    .replace(/\([^()]*\)|\[[^\]]*\]|<[^>]*>|〈[^〉]*〉/g, "")
+    .replace(/(^|[^a-z])(?:(?:n|v|vt|vi|a|ad|adj|adv|prep|conj|pron|int|interj|aux|art|phr|pl)\s*\.\s*)+/gi, "$1")
+    .split(/[,;/\n①-⑳]/)
+    .map((part) => part.trim())
+    .filter((part) => /[가-힣a-z]/i.test(part));
+}
+
+const hasSharedSheetMeaning = (first, second) => first.some((a) => second.some((b) => a === b || (Math.min(a.length, b.length) >= 2 && (a.includes(b) || b.includes(a)))));
+
+const sheetBookCache = new WeakMap();
+
+function getSheetBook(words) {
+  if (!sheetBookCache.has(words)) {
+    const items = words.map((word) => ({ word, key: normalizeEnglishWord(foldSheetText(word.en)), pos: getSheetPos(word.ko), meanings: getSheetMeanings(word.ko).map((part) => part.replace(/[^가-힣a-z]/gi, "")).filter(Boolean) }));
+    sheetBookCache.set(words, { items, hard: new Map(), extreme: new Map() });
+  }
+  return sheetBookCache.get(words);
+}
+
+// a를 b로 바꾸려면 글자를 몇 번 고쳐야 하는지 센다. 이웃한 두 글자가 뒤바뀐 것은 한 번으로 센다.
+function getSheetLetterDistance(a, b) {
+  let before = [];
+  let prev = Array.from({ length: b.length + 1 }, (_, idx) => idx);
+  for (let i = 1; i <= a.length; i += 1) {
+    const row = [i];
+    for (let j = 1; j <= b.length; j += 1) {
+      row[j] = Math.min(prev[j] + 1, row[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) row[j] = Math.min(row[j], before[j - 2] + 1);
+    }
+    before = prev;
+    prev = row;
+  }
+  return prev[b.length];
+}
+
+function countSameSheetLetters(a, b, fromEnd) {
+  let count = 0;
+  while (count < 4 && count < a.length && count < b.length && (fromEnd ? a[a.length - 1 - count] === b[b.length - 1 - count] : a[count] === b[count])) count += 1;
+  return count;
+}
+
+// 어려움: 이전 방식의 철자 점수를 그대로 쓴다.
+function getHardSheetItems(book, target) {
+  if (!book.hard.has(target.word.i)) {
+    book.hard.set(target.word.i, book.items
+      .map((item) => ({ item, score: getSpellingSimilarityScore(target.key, item.key, "hard") }))
+      .filter(({ score }) => score > 0)
+      .sort((a, b) => b.score - a.score)
+      .slice(0, 300)
+      .map(({ item }) => item));
+  }
+  return book.hard.get(target.word.i);
+}
+
+// 최고난도: 품사가 같은 단어를 전체 철자 45, 앞 철자 45, 끝 철자 10점으로 매긴다. (단어 테스트지 v6.5와 같은 기준)
+function getExtremeSheetItems(book, target) {
+  if (!book.extreme.has(target.word.i)) {
+    const found = [];
+    book.items.forEach((item) => {
+      if (item.key === target.key || (target.pos.size && ![...item.pos].some((value) => target.pos.has(value)))) return;
+      const start = countSameSheetLetters(target.key, item.key, false);
+      const end = countSameSheetLetters(target.key, item.key, true);
+      if (!start && end < 2) return;
+      const likeness = 1 - getSheetLetterDistance(target.key, item.key) / Math.max(target.key.length, item.key.length);
+      found.push({ item, score: 45 * likeness + 45 * (start / 4) + 10 * (end / 4) });
+    });
+    book.extreme.set(target.word.i, found.sort((a, b) => b.score - a.score).slice(0, 300).map(({ item }) => item));
+  }
+  return book.extreme.get(target.word.i);
+}
+
+// 정답(answers)과 뜻이 겹치거나 모양만 바뀐 단어를 빼고 오답 번호를 고른다.
+function pickSheetWrong({ words, cond, target, answers = [target], count, avoid = [], accept, samePos = false }) {
+  const book = getSheetBook(words);
+  const main = book.items[target];
+  const answerItems = answers.map((index) => book.items[index]);
+  const blocked = new Set([...avoid, ...answers]);
+  const picked = [];
+  const take = (list, posOnly) => {
+    for (const item of list) {
+      if (picked.length >= count) return;
+      if (blocked.has(item.word.i) || !item.key || (accept && !accept(item.word.en))) continue;
+      if (posOnly && main.pos.size && ![...item.pos].some((value) => main.pos.has(value))) continue;
+      if (answerItems.some((answer) => isSameSheetFamily(answer.key, item.key) || hasSharedSheetMeaning(answer.meanings, item.meanings))) continue;
+      if (picked.some((other) => isSameSheetFamily(other.key, item.key))) continue;
+      picked.push(item);
+      blocked.add(item.word.i);
+    }
+  };
+  const lists = [];
+  if (cond.level === "easy") {
+    const days = new Set(cond.days);
+    lists.push(shuffleSheet(book.items.filter((item) => days.has(item.word.day))));
+  }
+  if (cond.level === "extreme") lists.push(getExtremeSheetItems(book, main));
+  lists.forEach((list) => {
+    if (samePos) take(list, true);
+    take(list, false);
+  });
+  if (picked.length < count) {
+    const next = cond.level === "hard" || cond.level === "extreme" ? getHardSheetItems(book, main) : shuffleSheet(book.items);
+    if (samePos) take(next, true);
+    take(next, false);
+  }
+  if (picked.length < count) take(shuffleSheet(book.items), false);
+  return picked.map((item) => item.word.i);
+}
+
+const startsWithSheetVowel = (text) => (/^[aeiouàâéèêô]/i.test(text) && !/^(?:uni(?![nmd])|unanim|use|usu|usa|usur|eu|ewe|one\b|once|ubiq|uto|ura|uri)/i.test(text)) || /^(?:hour|honest|hono|heir)/i.test(text);
+
+// 빈칸 앞이 a, an이면 같은 관사가 붙는 단어만 보기로 쓴다.
+function getSheetArticleRule(blank) {
+  const index = blank.parts.findIndex((part) => part.hit);
+  const article = (blank.parts[index - 1]?.text || "").match(/(?:^|[\s"“‘'(])(an?)\s+$/i)?.[1]?.toLowerCase();
+  return article ? (en) => startsWithSheetVowel(en) === (article === "an") : undefined;
+}
+
+// ── 단어 고르기와 문제 만들기 ──
+function getSheetExamCount(word, cond) {
+  return word.src.filter(([school, year]) => (!cond.yearFrom || year >= cond.yearFrom) && (!cond.yearTo || year <= cond.yearTo) && (!cond.schools.length || cond.schools.includes(school))).length;
+}
+
+function getSheetRangeWords(words, cond) {
+  const days = new Set(cond.days);
+  return words.filter((word) => days.has(word.day) && word.pos >= cond.from && word.pos <= cond.to);
+}
+
+function getSheetPool(words, cond) {
+  return getSheetRangeWords(words, cond).filter((word) => (!cond.stars.length || cond.stars.includes(word.star)) && (!cond.examOnly || getSheetExamCount(word, cond) >= cond.minCount));
+}
+
+// 고른 DAY에서 번갈아 한 개씩 나오도록 줄을 세운다.
+function lineUpSheetWords(pool) {
+  const groups = new Map();
+  shuffleSheet(pool).forEach((word) => {
+    if (!groups.has(word.day)) groups.set(word.day, []);
+    groups.get(word.day).push(word);
+  });
+  const lists = shuffleSheet([...groups.values()]);
+  const line = [];
+  for (let round = 0; line.length < pool.length; round += 1) lists.forEach((list) => list[round] && line.push(list[round]));
+  return line;
+}
+
+function shuffleSheet(items) {
+  const list = [...items];
+  for (let index = list.length - 1; index > 0; index -= 1) {
+    const other = Math.floor(Math.random() * (index + 1));
+    [list[index], list[other]] = [list[other], list[index]];
+  }
+  return list;
+}
+
+const getSheetTotal = (counts) => SHEET_TYPES.reduce((sum, { id }) => sum + (Number(counts[id]) || 0), 0);
+
+// 한 쪽에 10문제씩 나눈다. 직접 나눌 때는 적은 그대로 쓴다.
+function getSheetPagePlan(split, counts, plan) {
+  if (split === "manual") return plan.filter((page) => getSheetTotal(page) > 0).map((page) => SHEET_TYPES.flatMap(({ id }) => Array(Number(page[id]) || 0).fill(id)));
+  const slots = SHEET_TYPES.flatMap(({ id }) => Array(Number(counts[id]) || 0).fill(id));
+  return Array.from({ length: Math.ceil(slots.length / SHEET_PAGE_MAX) }, (_, index) => slots.slice(index * SHEET_PAGE_MAX, (index + 1) * SHEET_PAGE_MAX));
+}
+
+function makeSheetQuestion({ words, cond, type, word, example, tried }) {
+  const blanks = getSheetBlanks(word);
+  const first = type === "replace" ? blanks.findIndex((blank) => blank?.isBase) : -1;
+  const ex = example ?? (first >= 0 ? first : blanks.findIndex(Boolean));
+  const question = { type, w: word.i, ex, options: [], answer: 0 };
+  if (tried) question.tried = tried;
+  if (type === "bank") return question;
+
+  const accept = getSheetArticleRule(blanks[ex]);
+  const wrong = pickSheetWrong({ words, cond, target: word.i, count: 3, accept });
+  question.options = shuffleSheet([word.i, ...wrong]);
+  question.answer = question.options.indexOf(word.i);
+  if (type === "replace") [question.wrong] = pickSheetWrong({ words, cond, target: word.i, count: 1, avoid: wrong, accept, samePos: true });
+  return question;
+}
+
+// 보기 칸 = 그 쪽의 정답 + 다른 단어 5개. keep이 있으면 쓸 수 있는 것은 자리를 바꾸지 않는다.
+function makeSheetBank({ words, cond, page, used, keep }) {
+  const answers = page.filter((item) => item.type === "bank").map((item) => item.w);
+  if (!answers.length) return [];
+  const book = getSheetBook(words);
+  const isSafe = (index) => !used.has(index) && !answers.some((answer) => isSameSheetFamily(book.items[answer].key, book.items[index].key) || hasSharedSheetMeaning(book.items[answer].meanings, book.items[index].meanings));
+  const extras = (keep || []).filter((index) => !answers.includes(index) && isSafe(index)).slice(0, SHEET_BANK_EXTRA);
+  const targets = shuffleSheet(answers);
+  for (let turn = 0; extras.length < SHEET_BANK_EXTRA && turn < SHEET_BANK_EXTRA * 2; turn += 1) {
+    extras.push(...pickSheetWrong({ words, cond, target: targets[turn % targets.length], answers, count: 1, avoid: [...used, ...extras] }));
+  }
+  const all = [...answers, ...extras];
+  if (!keep) return shuffleSheet(all);
+  const added = all.filter((index) => !keep.includes(index));
+  const bank = keep.map((index) => (all.includes(index) ? index : added.shift())).filter((index) => index !== undefined);
+  return [...bank, ...added];
+}
+
+function getSheetUsed(pages) {
+  return new Set(pages.flatMap((page) => page.items.map((item) => item.w)));
+}
+
+const hasSheetConflict = (book, index, others) => others.some((other) => isSameSheetFamily(book.items[other].key, book.items[index].key) || hasSharedSheetMeaning(book.items[other].meanings, book.items[index].meanings));
+
+function makeSheetExam({ words, cond, pagePlan, chosen }) {
+  const book = getSheetBook(words);
+  const line = lineUpSheetWords((chosen || getSheetPool(words, cond)).filter(canMakeSheetBlank));
+  const asked = pagePlan.reduce((sum, page) => sum + page.length, 0);
+  // 문맥 교체형은 원형 그대로 쓰인 예문이 있는 단어가 필요해서, 직접 고른 단어에서는 그런 단어를 먼저 남겨 둔다.
+  let baseNeed = chosen ? pagePlan.flat().filter((type) => type === "replace").length : 0;
+  const pages = pagePlan.map((slots) => {
+    const items = [];
+    slots.forEach((type) => {
+      if (!line.length) return;
+      let index = 0;
+      if (type === "replace") {
+        index = line.findIndex(hasSheetBaseBlank);
+        baseNeed -= 1;
+      } else {
+        const bankWords = type === "bank" ? items.filter((item) => item.type === "bank").map((item) => item.w) : [];
+        const isShort = baseNeed > 0 && line.filter(hasSheetBaseBlank).length <= baseNeed;
+        const isFree = (word) => !(isShort && hasSheetBaseBlank(word));
+        index = line.findIndex((word) => isFree(word) && !hasSheetConflict(book, word.i, bankWords));
+        if (index < 0) index = line.findIndex(isFree);
+      }
+      const [word] = line.splice(Math.max(0, index), 1);
+      items.push(makeSheetQuestion({ words, cond, type, word }));
+    });
+    return { items, bank: [] };
+  }).filter((page) => page.items.length);
+  const used = getSheetUsed(pages);
+  pages.forEach((page) => {
+    page.bank = makeSheetBank({ words, cond, page: page.items, used });
+  });
+  return { pages, cond, asked, made: used.size, id: Date.now() };
+}
+
+// 한 문제만 다른 단어(또는 다른 예문)로 바꾼다. 번호와 다른 문제는 그대로 둔다.
+function changeSheetQuestion({ words, exam, pageIndex, itemIndex, kind }) {
+  const page = exam.pages[pageIndex];
+  const item = page.items[itemIndex];
+  const word = words[item.w];
+  let next;
+  if (kind === "example") {
+    const usable = getSheetBlanks(word).map((blank, index) => (blank ? index : -1)).filter((index) => index >= 0);
+    next = makeSheetQuestion({ words, cond: exam.cond, type: item.type, word, example: usable[(usable.indexOf(item.ex) + 1) % usable.length], tried: item.tried });
+    if (item.type !== "bank") {
+      // 관사 때문에 맞지 않는 보기가 생길 때만 보기를 새로 고른다.
+      const accept = getSheetArticleRule(getSheetBlanks(word)[next.ex]);
+      if (!accept || [...item.options, ...(item.wrong === undefined ? [] : [item.wrong])].every((index) => index === item.w || accept(words[index].en))) next = { ...item, ex: next.ex };
+    }
+  } else {
+    const used = getSheetUsed(exam.pages);
+    const inBank = new Set(exam.pages.flatMap((other) => other.bank));
+    const usable = getSheetPool(words, exam.cond).filter((other) => !used.has(other.i) && canMakeSheetBlank(other));
+    if (!usable.length) return null;
+    // 보기 칸에 이미 나온 단어는 다른 단어가 있으면 쓰지 않는다.
+    const outside = usable.filter((other) => !inBank.has(other.i));
+    const pool = outside.length ? outside : usable;
+    const tried = [...(item.tried || []), item.w];
+    const fresh = pool.filter((other) => !tried.includes(other.i));
+    // DAY가 한쪽으로 쏠리지 않게 같은 DAY의 단어를 먼저 쓴다.
+    const list = shuffleSheet(fresh.length ? fresh : pool).sort((a, b) => (b.day === word.day) - (a.day === word.day));
+    const book = getSheetBook(words);
+    const others = item.type === "bank" ? page.items.filter((other) => other.type === "bank" && other !== item).map((other) => other.w) : [];
+    const picked = list.find((other) => (item.type !== "replace" || hasSheetBaseBlank(other)) && !hasSheetConflict(book, other.i, others)) || list[0];
+    next = makeSheetQuestion({ words, cond: exam.cond, type: item.type, word: picked, tried: fresh.length ? tried : [item.w] });
+  }
+  const items = page.items.map((other, index) => (index === itemIndex ? next : other));
+  const pages = exam.pages.map((other, index) => (index === pageIndex ? { ...other, items } : other));
+  if (item.type === "bank" && kind !== "example") {
+    const used = getSheetUsed(pages);
+    const keep = page.bank.map((index) => (index === item.w ? next.w : index)).filter((index, position, list) => list.indexOf(index) === position);
+    pages[pageIndex] = { items, bank: makeSheetBank({ words, cond: exam.cond, page: items, used, keep }) };
+  }
+  return { ...exam, pages };
+}
+
+// ── 표시 글자 ──
+function formatSheetDays(days) {
+  const groups = [];
+  [...days].sort((a, b) => a - b).forEach((day) => {
+    const last = groups[groups.length - 1];
+    if (last && day === last[1] + 1) last[1] = day;
+    else groups.push([day, day]);
+  });
+  const texts = groups.map(([start, end]) => (start === end ? `${start}` : end === start + 1 ? `${start}, ${end}` : `${start}~${end}`));
+  return texts.length > 8 ? `DAY ${texts.slice(0, 7).join(", ")} 외` : `DAY ${texts.join(", ")}`;
+}
+
+function formatSheetSources(src, max = 3) {
+  const text = src.slice(0, max).map(([school, year]) => (year ? `${school} ${year}` : school)).join(", ");
+  return src.length > max ? `${text} 외 ${src.length - max}` : text;
+}
+
+function getShortSheetMeaning(ko) {
+  return getSheetMeanings(ko).slice(0, 3).join(", ");
+}
+
+function getSheetSummary(cond, info) {
+  const texts = [];
+  if (cond.stars.length) texts.push([...cond.stars].sort((a, b) => b - a).map((star) => "★".repeat(star)).join(" "));
+  if (cond.examOnly) {
+    const from = cond.yearFrom || info.yearFrom;
+    const to = cond.yearTo || info.yearTo;
+    texts.push(from > info.yearFrom && to >= info.yearTo ? `${from}년 이후` : from > info.yearFrom || to < info.yearTo ? `${from}~${to}년` : "기출 단어");
+    if (cond.schools.length) texts.push(cond.schools.length === 1 ? cond.schools[0] : `대학 ${cond.schools.length}곳`);
+    if (cond.minCount > 1) texts.push(`${cond.minCount}번 이상`);
+  }
+  return texts.join(" · ");
+}
+
+// 정답지를 나눈다. 0은 시험지와 같게 나누는 것이다.
+function splitSheetAnswers(rows, pages, setting) {
+  if (!rows.length) return [];
+  if (!setting) return pages.map((page) => rows.filter((row) => row.page === page.no));
+  const count = Math.min(rows.length, Math.max(setting, Math.ceil(rows.length / SHEET_ANSWER_PAGE_MAX)));
+  const size = Math.floor(rows.length / count);
+  const rest = rows.length % count;
+  let start = 0;
+  return Array.from({ length: count }, (_, index) => {
+    const end = start + size + (index < rest ? 1 : 0);
+    const list = rows.slice(start, end);
+    start = end;
+    return list;
+  });
+}
+
+// ── 시험지·정답지 한 쪽 ──
+// 글자 크기는 쪽마다 --f(기준 크기)와 --p(여분 간격)로만 정해서, A4에 맞출 때 이 두 값만 바꾼다.
+const sheetFont = (ratio) => `calc(var(--f) * ${ratio})`;
+const SHEET_CARD = { border: "1px solid #cbd5e1", borderRadius: "10px", display: "flex", flexDirection: "column", justifyContent: "space-evenly", boxSizing: "border-box", position: "relative", minWidth: 0 };
+
+function SheetFrame({ kind, title, metaText, boxes, fit, top, columns, children }) {
+  const list = React.Children.toArray(children);
+  const half = Math.ceil(list.length / columns);
+  const isSpread = fit?.fill;
+  return (
+    <div data-sheet-page={kind} style={{ "--f": `${fit?.size || 12}px`, "--p": `${fit?.pad || 0}px`, width: SHEET_WIDTH, height: SHEET_HEIGHT, boxSizing: "border-box", padding: "20px 26px", background: "#ffffff", color: "#0f172a", fontFamily: SHEET_FONT, letterSpacing: "normal", lineHeight: 1.3, textAlign: "left", display: "flex", flexDirection: "column", wordBreak: "keep-all", overflowWrap: "anywhere", contain: "layout size" }}>
+      <div style={{ background: "#1e3a8a", color: "#ffffff", borderRadius: "10px", padding: "10px 14px", marginBottom: "9px", display: "flex", alignItems: "center", gap: "8px", flex: "none" }}>
+        <div style={{ flex: 1, minWidth: 0 }}>
+          <div style={{ fontSize: "23px", fontWeight: 900, lineHeight: 1.2 }}>{title}</div>
+          {metaText && <div style={{ fontSize: "11px", fontWeight: 700, color: "#dbeafe", marginTop: "2px" }}>{metaText}</div>}
+        </div>
+        {boxes}
+      </div>
+      <div data-sheet-body="" style={{ flex: 1, minHeight: 0 }}>
+        <div data-sheet-content="" style={{ height: "100%", display: "flex", flexDirection: "column" }}>
+          {top}
+          <div style={{ flex: "1 0 auto", display: "flex", gap: "8px" }}>
+            {Array.from({ length: columns }, (_, column) => (
+              <div key={column} style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: "5px", justifyContent: isSpread && !fit.grow ? "space-between" : "flex-start" }}>
+                {list.slice(column * half, (column + 1) * half).map((child) => React.cloneElement(child, { grow: isSpread && fit.grow }))}
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SheetNameBox({ label, width }) {
+  return <div style={{ width, height: "38px", boxSizing: "border-box", padding: "0 11px", background: "#ffffff", color: "#1e3a8a", borderRadius: "8px", fontSize: "14px", fontWeight: 900, display: "flex", alignItems: "center", flex: "none" }}>{label}</div>;
+}
+
+function SheetSentence({ parts, render }) {
+  return parts.map((part, index) => (part.hit ? <React.Fragment key={index}>{render(part)}</React.Fragment> : <React.Fragment key={index}>{part.text}</React.Fragment>));
+}
+
+const SheetStars = ({ count }) => (count ? <span style={{ color: "#f59e0b", whiteSpace: "nowrap" }}>{"★".repeat(count)}</span> : null);
+
+function SheetQuestion({ row, words, settings, grow, picked, onPick, tools }) {
+  const { item, no } = row;
+  const word = words[item.w];
+  const blank = getSheetBlanks(word)[item.ex];
+  const isBank = item.type === "bank";
+  const wrong = item.wrong === undefined ? "" : words[item.wrong].en;
+  const info = (settings.showStar || settings.showExam) && (
+    <span style={{ marginLeft: "auto", paddingLeft: "10px", textAlign: "right", flex: "none", maxWidth: "50%" }}>
+      {settings.showStar && <SheetStars count={word.star} />}
+      {settings.showExam && word.src.length > 0 && <span> {formatSheetSources(word.src)}</span>}
+    </span>
+  );
+  const guide = (text) => <div style={{ display: "flex", color: "#1e3a8a", fontSize: sheetFont(0.86), fontWeight: 900 }}><span>{no}. {text}</span>{info}</div>;
+  const sentence = (
+    <div style={{ flex: isBank ? 1 : "none", minWidth: 0, background: "#f8fafc", border: "1px solid #e2e8f0", borderRadius: "8px", padding: "3px 9px", fontSize: sheetFont(1), fontWeight: 600, lineHeight: settings.testLine }}>
+      <SheetSentence
+        parts={blank.parts}
+        render={(part) => (item.type === "replace" && wrong
+          ? <span style={{ fontWeight: 900, textDecoration: "underline", textUnderlineOffset: "3px" }}>{part.first ? wrong[0].toUpperCase() + wrong.slice(1) : wrong}</span>
+          : <span style={{ whiteSpace: "nowrap" }}>______</span>)}
+      />
+    </div>
+  );
+  return (
+    <div
+      data-question={no}
+      onClick={onPick ? () => onPick(row) : undefined}
+      style={{ ...SHEET_CARD, flex: `${grow ? 1 : 0} 0 auto`, padding: "calc(5px + var(--p)) 11px", gap: "calc(3px + var(--p) / 2)", background: "#ffffff", cursor: onPick ? "pointer" : undefined, outline: picked ? "3px solid #2563eb" : undefined }}
+    >
+      {picked && tools}
+      {isBank ? (
+        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+          <span style={{ color: "#1e3a8a", fontSize: sheetFont(1), fontWeight: 900 }}>{no}.</span>
+          {sentence}
+          {info && <span style={{ color: "#1e3a8a", fontSize: sheetFont(0.86), fontWeight: 900, maxWidth: "30%" }}>{info}</span>}
+        </div>
+      ) : (
+        <>
+          {item.type === "choice" && guide("다음 글의 빈칸에 들어갈 말로 가장 적절한 것을 고르시오.")}
+          {sentence}
+          {item.type === "replace" && guide("밑줄 친 단어를 문맥상 가장 적절한 단어로 바꾸면?")}
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", columnGap: "12px", rowGap: "calc(1px + var(--p) / 4)", paddingLeft: "3px", fontSize: sheetFont(0.93), fontWeight: 700, color: "#334155" }}>
+            {item.options.map((option, index) => <span key={option}>{toCircleNumber(index + 1)} {words[option].en}</span>)}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function SheetBankBox({ bank, words }) {
+  return (
+    <div style={{ flex: "none", marginBottom: "6px" }}>
+      <div style={{ color: "#1e3a8a", fontSize: sheetFont(0.95), fontWeight: 900, margin: "1px 0 5px" }}>* 빈칸에 알맞은 단어를 보기에서 골라 쓰세요.</div>
+      <div data-bank="" style={{ display: "grid", gridTemplateColumns: "repeat(5, minmax(0, 1fr))", gap: "calc(5px + var(--p) / 4) 8px", padding: "8px 12px", background: "#eff6ff", border: "1px solid #bfdbfe", borderRadius: "10px", color: "#1e3a8a", fontSize: sheetFont(0.95), fontWeight: 900 }}>
+        {bank.map((index, position) => <span key={index}>{toCircleNumber(position + 1)} {words[index].en}</span>)}
+      </div>
+    </div>
+  );
+}
+
+function SheetTestPage({ page, pageCount, metaText, words, settings, fit, picked, onPick, tools }) {
+  // 보기 칸은 보기 선택형 문제 바로 위에 놓는다.
+  const before = page.rows.filter((row) => row.item.type === "choice");
+  const after = page.rows.filter((row) => row.item.type !== "choice");
+  const question = (row) => <SheetQuestion key={row.no} row={row} words={words} settings={settings} picked={picked === row.no} onPick={onPick} tools={tools} />;
+  const box = page.bank.length ? <SheetBankSlot key="bank" bank={page.bank} words={words} /> : null;
+  const boxes = (
+    <>
+      {settings.showName && <SheetNameBox label="이름" width={190} />}
+      {settings.showScore && page.no === 1 && <SheetNameBox label="점수" width={130} />}
+    </>
+  );
+  return (
+    <SheetFrame kind="test" title={settings.title} metaText={[...metaText, `${page.no} / ${pageCount}쪽`].join(" · ")} boxes={boxes} fit={fit} columns={1} top={before.length ? null : page.bank.length > 0 && <SheetBankBox bank={page.bank} words={words} />}>
+      {[...before.map(question), before.length ? box : null, ...after.map(question)].filter(Boolean)}
+    </SheetFrame>
+  );
+}
+
+const SheetBankSlot = ({ bank, words }) => <SheetBankBox bank={bank} words={words} />;
+
+function SheetAnswer({ row, words, settings, grow }) {
+  const { item, no, bank } = row;
+  const word = words[item.w];
+  const blank = getSheetBlanks(word)[item.ex];
+  const answerNo = item.type === "bank" ? bank.indexOf(item.w) : item.answer;
+  const translation = word.tr[item.ex] || word.tr[0];
+  return (
+    <div data-answer={no} style={{ ...SHEET_CARD, flex: `${grow ? 1 : 0} 0 auto`, padding: "calc(4px + var(--p)) 12px", gap: "calc(1px + var(--p) / 2)", background: "#f8fafc", fontSize: sheetFont(1), fontWeight: 700, lineHeight: settings.answerLine }}>
+      <div style={{ display: "flex", color: "#1e3a8a", fontWeight: 900, fontSize: sheetFont(1.06) }}>
+        <span>{no}. {toCircleNumber(answerNo + 1)} {word.en} / {word.ko} {settings.answerStar && <SheetStars count={word.star} />}</span>
+        {settings.answerExam && word.src.length > 0 && <span style={{ marginLeft: "auto", paddingLeft: "12px", flex: "none", maxWidth: "42%", textAlign: "right", fontSize: sheetFont(0.93) }}>{formatSheetSources(word.src)}</span>}
+      </div>
+      {item.type !== "bank" && settings.wrongMode !== "off" && (
+        <div style={settings.wrongMode === "meaning" ? { display: "grid", gridTemplateColumns: "1fr 1fr", columnGap: "14px", color: "#475569" } : { color: "#475569" }}>
+          {settings.wrongMode === "word" && "보기: "}
+          {item.options.map((option, index) => (
+            <span key={option} style={{ marginRight: settings.wrongMode === "word" ? "12px" : 0, whiteSpace: settings.wrongMode === "word" ? "nowrap" : "normal", display: settings.wrongMode === "word" ? "inline-block" : "block", ...(index === item.answer ? { color: "#1d4ed8", fontWeight: 900 } : null) }}>
+              {toCircleNumber(index + 1)} {words[option].en}{settings.wrongMode === "meaning" && ` / ${getShortSheetMeaning(words[option].ko)}`}
+            </span>
+          ))}
+        </div>
+      )}
+      <div style={{ color: "#92400e" }}>
+        원문: <SheetSentence parts={blank.parts} render={(part) => <span style={{ textDecoration: "underline", textUnderlineOffset: "3px", fontWeight: 900 }}>{part.text}</span>} />
+      </div>
+      {settings.answerTranslation && translation && <div>해석: {translation}</div>}
+    </div>
+  );
+}
+
+function SheetAnswerPage({ rows, pageNo, pageCount, metaText, words, settings, fit }) {
+  return (
+    <SheetFrame kind="answer" title={settings.answerTitle} metaText={[...metaText, `${pageNo} / ${pageCount}쪽`].join(" · ")} fit={fit} columns={rows.length > 12 ? 2 : 1}>
+      {rows.map((row) => <SheetAnswer key={row.no} row={row} words={words} settings={settings} />)}
+    </SheetFrame>
+  );
+}
+
+// ── A4에 맞추기 ──
+// 숨겨 둔 쪽들의 글자 크기를 바꿔 보면서 모든 쪽이 A4 안에 들어가는 가장 큰 크기를 찾는다.
+function measureSheetPages(pages, { wanted, max, fill }) {
+  if (!pages.length || !pages[0].offsetWidth) return null;
+  const parts = pages.map((page) => {
+    const body = page.querySelector("[data-sheet-body]");
+    return { page, body, content: body.firstElementChild, room: 0, count: page.querySelectorAll("[data-question], [data-answer]").length, columns: page.querySelectorAll("[data-sheet-content] > div:last-child > div").length };
+  });
+  const before = parts.map(({ page }) => [page.style.getPropertyValue("--f"), page.style.getPropertyValue("--p")]);
+  parts.forEach((part) => {
+    part.room = part.body.clientHeight;
+    part.content.style.height = "auto";
+    part.page.style.setProperty("--p", "0px");
+  });
+  const getHeight = (part, size) => {
+    part.page.style.setProperty("--f", `${size}px`);
+    return part.content.offsetHeight;
+  };
+  const limit = parts.reduce((best, part) => {
+    if (getHeight(part, best) <= part.room) return best;
+    let low = 40;
+    let high = Math.round(best * 10);
+    while (high - low > 1) {
+      const middle = Math.floor((low + high) / 2);
+      if (getHeight(part, middle / 10) <= part.room) low = middle;
+      else high = middle;
+    }
+    return low / 10;
+  }, max);
+  const size = Math.min(limit, wanted);
+  const result = parts.map((part) => {
+    if (!fill) return { size, pad: 0, grow: false, fill: false };
+    const lines = Math.ceil(part.count / Math.max(1, part.columns));
+    const extra = (part.room - getHeight(part, size)) / Math.max(1, lines);
+    // 문제가 적으면 칸을 끝없이 늘리지 않고, 조금 넓힌 뒤 문항 사이를 고르게 벌린다.
+    return extra <= 64 ? { size, pad: 0, grow: true, fill: true } : { size, pad: 11, grow: false, fill: true };
+  });
+  parts.forEach((part, index) => {
+    part.content.style.height = "100%";
+    part.page.style.setProperty("--f", before[index][0]);
+    part.page.style.setProperty("--p", before[index][1]);
+  });
+  return { limit, size, pages: result };
+}
+
+// ── 새로고침해도 남기기 (창을 닫으면 지워지는 sessionStorage) ──
+const SHEET_STORAGE = "example-test-generator:v2:";
+
+function prepareSheetStorage() {
+  try {
+    const closedKey = `${SHEET_STORAGE}closedAt`;
+    const closedAt = Number(window.sessionStorage.getItem(closedKey));
+    if (closedAt > 0 && Date.now() - closedAt > 30000 && !document.wasDiscarded) ["book", "work", "settings"].forEach((key) => window.sessionStorage.removeItem(SHEET_STORAGE + key));
+    window.sessionStorage.removeItem(closedKey);
+    window.addEventListener("pagehide", () => {
+      try {
+        window.sessionStorage.setItem(closedKey, String(Date.now()));
+      } catch (error) {
+        console.warn(error);
+      }
+    });
+    window.addEventListener("pageshow", () => window.sessionStorage.removeItem(closedKey));
+  } catch (error) {
+    console.warn("저장 공간을 쓸 수 없습니다.", error);
+  }
+}
+prepareSheetStorage();
+
+function loadSheetValue(key) {
+  try {
+    return JSON.parse(window.sessionStorage.getItem(SHEET_STORAGE + key));
+  } catch (error) {
+    console.warn(error);
+    return null;
+  }
+}
+
+function saveSheetValue(key, value) {
+  try {
+    if (value === null) window.sessionStorage.removeItem(SHEET_STORAGE + key);
+    else window.sessionStorage.setItem(SHEET_STORAGE + key, JSON.stringify(value));
+    return true;
+  } catch (error) {
+    console.warn("자동 저장 실패", key, error);
+    try {
+      window.sessionStorage.removeItem(SHEET_STORAGE + key);
+    } catch (removeError) {
+      console.warn(removeError);
+    }
+    return false;
+  }
+}
+
+function packSheetBook(book) {
+  return { ...book, words: book.words.map((word) => [word.no, word.day, word.pos, word.star, word.en, word.ko, word.ex, word.tr, word.src]) };
+}
+
+function loadSheetBook() {
+  const saved = loadSheetValue("book");
+  if (!saved?.words?.length) return null;
+  return { ...saved, words: saved.words.map(([no, day, pos, star, en, ko, ex, tr, src], i) => ({ i, no, day, pos, star, en, ko, ex, tr, src })) };
+}
+
+// ── 화면 부품 ──
+const sheetButton = (active, extra) => cx("rounded-lg border px-1 py-[5px] text-center text-[13px] font-bold whitespace-nowrap transition disabled:cursor-not-allowed disabled:opacity-40", active ? "border-blue-600 bg-blue-600 text-white" : "border-slate-200 bg-white text-slate-900 hover:bg-slate-50", extra);
+
+function SheetCard({ title, side, children, className }) {
+  return (
+    <section className={cx("rounded-xl border border-slate-200 bg-white px-[11px] py-2", className)}>
+      <div className="mb-[7px] flex items-center justify-between text-[14px] font-black leading-5">
+        <span>{title}</span>
+        {side}
+      </div>
+      {children}
+    </section>
+  );
+}
+
+// 숫자 칸. 적는 동안에는 비워 둘 수 있고, Enter를 치면 onEnter를 부른다.
+function SheetNumber({ label, value, onChange, onEnter, min = 0, max = 999, decimal = false, className }) {
+  const [draft, setDraft] = useState(null);
+  const toValue = (text) => {
+    const number = Number(String(text).replace(decimal ? /[^\d.]/g : /\D/g, ""));
+    return Number.isFinite(number) ? number : min;
+  };
+  const commit = () => {
+    if (draft === null) return;
+    onChange(clamp(toValue(draft), min, max));
+    setDraft(null);
+  };
+  return (
+    <input
+      aria-label={label}
+      inputMode={decimal ? "decimal" : "numeric"}
+      value={draft ?? String(value)}
+      onFocus={(event) => event.target.select()}
+      onChange={(event) => {
+        const text = event.target.value.replace(decimal ? /[^\d.]/g : /\D/g, "").slice(0, 5);
+        setDraft(text);
+        if (!decimal && (text === "" ? min === 0 : Number(text) >= min)) onChange(clamp(Number(text), min, max));
+      }}
+      onBlur={commit}
+      onKeyDown={(event) => {
+        if (event.key !== "Enter" || event.nativeEvent.isComposing) return;
+        commit();
+        if (onEnter) onEnter();
+      }}
+      className={cx("rounded-lg border border-slate-300 bg-white py-1 text-center text-[13.5px] font-black outline-none focus:border-blue-600", className)}
+    />
+  );
+}
+
+function SheetToggle({ label, checked, onChange }) {
+  return (
+    <button type="button" role="switch" aria-checked={checked} aria-label={label} onClick={() => onChange(!checked)} className="flex w-full items-center justify-between py-[3px] text-[13px] font-bold">
+      <span>{label}</span>
+      <span className={cx("relative h-[19px] w-[34px] rounded-full transition", checked ? "bg-blue-600" : "bg-slate-300")}>
+        <span className={cx("absolute top-[2px] h-[15px] w-[15px] rounded-full bg-white transition-all", checked ? "left-[17px]" : "left-[2px]")} />
+      </span>
+    </button>
+  );
+}
+
+function SheetStepper({ label, value, step, min, max, onChange }) {
+  const move = (direction) => onChange(clamp(Math.round((value + step * direction) * 100) / 100, min, max));
+  return (
+    <div className="flex items-center justify-between py-[3px] text-[13px] font-bold">
+      <span>{label}</span>
+      <span className="flex items-center gap-1">
+        <button type="button" aria-label={`${label} 줄이기`} disabled={value <= min} onClick={() => move(-1)} className={sheetButton(false, "!w-7 !py-[1px]")}>-</button>
+        <SheetNumber label={label} decimal value={value} min={min} max={max} onChange={onChange} className="w-[46px] !py-[2px]" />
+        <button type="button" aria-label={`${label} 늘리기`} disabled={value >= max} onClick={() => move(1)} className={sheetButton(false, "!w-7 !py-[1px]")}>+</button>
+      </span>
+    </div>
+  );
+}
+
+function SheetUpload({ busy, error, onFile }) {
+  const [over, setOver] = useState(false);
+  const inputRef = useRef(null);
+  const notes = [
+    ["꼭 있어야 하는 칸", "번호, DAY, 단어, 뜻, 예문, 해석", "text-blue-700"],
+    ["있으면 조건으로 쓰는 칸", "중요도, 출제 학교", "text-amber-700"],
+    ["올리고 나면", "문제 만들기 화면으로 바로 넘어갑니다", "text-green-700"],
+  ];
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-[22px] bg-[#eef2f7] px-[70px] py-[60px]">
+      <div
+        onDragOver={(event) => {
+          event.preventDefault();
+          setOver(true);
+        }}
+        onDragLeave={() => setOver(false)}
+        onDrop={(event) => {
+          event.preventDefault();
+          setOver(false);
+          onFile(event.dataTransfer.files?.[0]);
+        }}
+        className={cx("flex min-h-[420px] flex-1 flex-col items-center justify-center gap-6 rounded-[28px] border-[3px] border-dashed", over ? "border-blue-600 bg-blue-50" : "border-blue-300 bg-white")}
+      >
+        {busy ? <Loader2 className="h-24 w-24 animate-spin text-blue-600" /> : <Upload className="h-24 w-24 text-blue-600" />}
+        <p className="text-[52px] font-black leading-none">{busy ? "엑셀을 읽는 중입니다" : "예문 엑셀 올리기"}</p>
+        <p className={cx("text-[25px] font-bold", error ? "text-red-600" : "text-slate-600")}>{error || "파일을 여기에 끌어다 놓거나 버튼을 누르세요"}</p>
+        <button type="button" disabled={busy} onClick={() => inputRef.current?.click()} className="rounded-2xl bg-blue-600 px-[90px] py-5 text-[28px] font-black text-white hover:bg-blue-700 disabled:opacity-50">파일 선택</button>
+        <input ref={inputRef} type="file" accept=".xlsx,.xls,.xlsm" data-sheet-file="" className="hidden" onChange={(event) => {
+          onFile(event.target.files?.[0]);
+          event.target.value = "";
+        }} />
+      </div>
+      <div className="grid grid-cols-3 gap-4">
+        {notes.map(([title, text, color]) => (
+          <div key={title} className="rounded-2xl border border-slate-200 bg-white px-6 py-5">
+            <p className={cx("text-[24px] font-black", color)}>{title}</p>
+            <p className="mt-2 text-[20px] font-bold text-slate-700">{text}</p>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function SheetSchoolPicker({ schools, selected, onChange, onClose }) {
+  return (
+    <>
+      <div className="fixed inset-0 z-40" onClick={onClose} />
+      <div role="dialog" aria-label="대학 고르기" className="fixed bottom-4 left-[352px] z-50 w-[640px] max-w-[calc(100vw-370px)] rounded-2xl border border-slate-300 bg-white p-4 shadow-2xl">
+        <div className="mb-3 flex items-center gap-2">
+          <p className="flex-1 text-[16px] font-black">대학 고르기 <span className="text-[13px] text-blue-700">{selected.length ? `${selected.length}곳 골랐습니다` : "전체"}</span></p>
+          <button type="button" onClick={() => onChange([])} className={sheetButton(!selected.length, "!px-4")}>전체</button>
+          <button type="button" onClick={onClose} className={sheetButton(false, "!px-4")}>닫기</button>
+        </div>
+        <div className="grid grid-cols-5 gap-[6px]">
+          {schools.map(([school, count]) => {
+            const active = selected.includes(school);
+            return (
+              <button key={school} type="button" aria-pressed={active} onClick={() => onChange(active ? selected.filter((name) => name !== school) : [...selected, school])} className={sheetButton(active, "truncate")}>
+                {school} <span className={active ? "text-blue-100" : "text-slate-400"}>{count}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </>
+  );
+}
+
+// 왼쪽: 조건
+function SheetLeft({ book, info, cond, setCond, pool, rangeWords, pickMode, setPickMode, split, setSplit, counts, setCounts, plan, setPlan, planPage, setPlanPage, extraOpen, setExtraOpen, chosenCount, total, pageCount, onMake, onFile, notify }) {
+  const fileRef = useRef(null);
+  const [schoolOpen, setSchoolOpen] = useState(false);
+  const change = (patch) => setCond((prev) => ({ ...prev, ...patch }));
+  const toggle = (key, value) => setCond((prev) => ({ ...prev, [key]: prev[key].includes(value) ? prev[key].filter((item) => item !== value) : [...prev[key], value] }));
+  const allDays = info.days.length > 0 && info.days.every((day) => cond.days.includes(day));
+  const shown = split === "manual" ? plan[planPage] || SHEET_EMPTY_COUNTS : counts;
+  const pageTotal = getSheetTotal(shown);
+  const summary = getSheetSummary(cond, info);
+  const examOff = !book.hasExam || !cond.examOnly;
+
+  const changeCount = (id, value) => {
+    if (split === "auto") {
+      setCounts((prev) => ({ ...prev, [id]: value }));
+      return;
+    }
+    const room = SHEET_PAGE_MAX - (pageTotal - shown[id]);
+    if (value > room) notify(`한 쪽에는 ${SHEET_PAGE_MAX}문제까지 넣을 수 있습니다`);
+    setPlan((prev) => prev.map((page, index) => (index === planPage ? { ...page, [id]: Math.min(value, room) } : page)));
+  };
+  const resetCounts = () => {
+    setCounts(SHEET_EMPTY_COUNTS);
+    setPlan([SHEET_EMPTY_COUNTS]);
+    setPlanPage(0);
+  };
+  const totalText = pickMode === "pick"
+    ? chosenCount === total ? (total ? `고른 ${chosenCount}개 모두 배정 · A4 ${pageCount}쪽` : "단어를 고르고 문제 수를 적어 주세요") : `고른 단어 ${chosenCount}개 · 문제 수 ${total}개`
+    : split === "manual" ? `이 쪽 ${pageTotal} / ${SHEET_PAGE_MAX}문제 · 총 ${total}문제` : total ? `총 ${total}문제 · A4 ${pageCount}쪽` : "문제 수를 적어 주세요";
+  const isMismatch = pickMode === "pick" && chosenCount !== total;
+
+  return (
+    <aside className="flex w-[344px] shrink-0 flex-col gap-[6px] overflow-y-auto border-r border-slate-200 bg-white p-[10px]">
+      <div className="flex shrink-0 items-center gap-2 rounded-xl border border-green-200 bg-green-50 px-[11px] py-[5px]">
+        <div className="min-w-0 flex-1 text-[13px] font-bold leading-[1.4]">
+          <p className="truncate" title={book.fileName}>{book.fileName}</p>
+          <p className="text-[12px] text-green-700">{book.words.length.toLocaleString()}단어 · DAY {info.days[0]}~{info.days.at(-1)}</p>
+        </div>
+        <button type="button" onClick={() => fileRef.current?.click()} className={sheetButton(false, "!px-[9px] !py-[3px]")}>바꾸기</button>
+        <input ref={fileRef} type="file" accept=".xlsx,.xls,.xlsm" data-sheet-file="" className="hidden" onChange={(event) => {
+          onFile(event.target.files?.[0]);
+          event.target.value = "";
+        }} />
+      </div>
+
+      <SheetCard title="1. DAY" className="flex min-h-[122px] flex-[0_1_auto] flex-col" side={<button type="button" onClick={() => change({ days: allDays ? [] : info.days })} className="text-[12px] font-bold text-blue-700 hover:underline">{allDays ? "전체 해제" : "전체 선택"}</button>}>
+        <div className="grid min-h-[31px] flex-[0_1_175px] grid-cols-8 gap-[5px] overflow-y-auto" style={{ gridAutoRows: "31px" }}>
+          {info.days.map((day) => <button key={day} type="button" aria-label={`DAY ${day}`} aria-pressed={cond.days.includes(day)} onClick={() => toggle("days", day)} className={sheetButton(cond.days.includes(day), "!p-0")}>{day}</button>)}
+        </div>
+        <div className="mt-[7px] flex shrink-0 items-center gap-[6px] text-[13px] font-bold">
+          <span>각 DAY</span>
+          <SheetNumber label="시작 번호" value={cond.from} min={1} max={info.maxPos} onChange={(from) => change({ from })} onEnter={onMake} className="w-[52px]" />
+          <span>번 ~</span>
+          <SheetNumber label="끝 번호" value={cond.to} min={1} max={info.maxPos} onChange={(to) => change({ to })} onEnter={onMake} className="w-[52px]" />
+          <span>번</span>
+          <button type="button" onClick={() => change({ from: 1, to: info.maxPos })} className={sheetButton(cond.from === 1 && cond.to === info.maxPos, "ml-auto !px-3 !py-1")}>전체</button>
+        </div>
+      </SheetCard>
+
+      <SheetCard title="2. 단어 정하기" className="shrink-0" side={<span className="text-[13px] font-bold text-blue-700">고를 수 있는 단어 <b className="text-[16px]">{pool.length.toLocaleString()}</b>개</span>}>
+        <div className="grid grid-cols-2 gap-[5px]">
+          {[["random", "랜덤"], ["pick", "직접 고르기"]].map(([id, label]) => <button key={id} type="button" aria-pressed={pickMode === id} onClick={() => setPickMode(id)} className={sheetButton(pickMode === id)}>{label}</button>)}
+        </div>
+      </SheetCard>
+
+      <SheetCard title="3. 유형별 출제 설정" className="shrink-0" side={<button type="button" onClick={resetCounts} className={sheetButton(false, "!px-[10px] !py-[2px] !text-[12px]")}>초기화</button>}>
+        <div className="mb-[7px] flex items-center gap-[6px] text-[13px] font-bold">
+          <span className="mr-1">쪽 나누기</span>
+          {[["auto", "자동"], ["manual", "직접"]].map(([id, label]) => <button key={id} type="button" aria-pressed={split === id} onClick={() => setSplit(id)} className={sheetButton(split === id, "flex-1")}>{label}</button>)}
+        </div>
+        {split === "manual" && (
+          <div className="-mr-1 mb-[3px] flex gap-[5px] overflow-x-auto pb-1 pr-1 pt-1 [scrollbar-width:thin]">
+            {plan.map((page, index) => (
+              <span key={index} className="relative shrink-0">
+                <button type="button" aria-pressed={planPage === index} onClick={() => setPlanPage(index)} className={sheetButton(false, cx("!px-[10px]", planPage === index && "!border-blue-600 !bg-blue-50 !text-blue-700"))}>{index + 1}쪽 · {getSheetTotal(page)}</button>
+                {plan.length > 1 && planPage === index && (
+                  <button type="button" aria-label={`${index + 1}쪽 지우기`} onClick={() => {
+                    setPlan((prev) => prev.filter((_, position) => position !== index));
+                    setPlanPage(Math.max(0, index - 1));
+                  }} className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-slate-700 text-white"><X className="h-3 w-3" /></button>
+                )}
+              </span>
+            ))}
+            {plan.length < SHEET_PLAN_MAX && (
+              <button type="button" onClick={() => {
+                setPlan((prev) => [...prev, SHEET_EMPTY_COUNTS]);
+                setPlanPage(plan.length);
+              }} className={sheetButton(false, "shrink-0 !px-[10px] !text-blue-700")}>+ 쪽 추가</button>
+            )}
+          </div>
+        )}
+        <div className="grid gap-[5px]">
+          {SHEET_TYPES.map(({ id, label }) => (
+            <div key={id} className="flex items-center justify-between text-[13px] font-bold">
+              <span className={shown[id] ? "text-blue-700" : ""}>{label}</span>
+              <SheetNumber key={`${split}-${planPage}-${id}`} label={`${label} 문제 수`} value={shown[id]} max={split === "manual" ? 99 : SHEET_TYPE_MAX} onChange={(value) => changeCount(id, value)} onEnter={onMake} className={cx("w-[58px]", shown[id] > 0 && "!border-blue-600")} />
+            </div>
+          ))}
+        </div>
+        <p className={cx("mt-[7px] rounded-lg border py-[5px] text-center text-[13px] font-bold", isMismatch ? "border-amber-300 bg-amber-50 text-amber-800" : "border-blue-200 bg-blue-50 text-blue-700")}>{totalText}</p>
+      </SheetCard>
+
+      <SheetCard title="4. 난이도" className="shrink-0">
+        <div className="grid grid-cols-4 gap-[5px]">
+          {SHEET_LEVELS.map(([id, label]) => <button key={id} type="button" aria-pressed={cond.level === id} onClick={() => change({ level: id })} className={sheetButton(cond.level === id)}>{label}</button>)}
+        </div>
+      </SheetCard>
+
+      <section className={cx("shrink-0 rounded-xl border bg-white px-[11px] py-2", extraOpen || summary ? "border-blue-300" : "border-slate-200")}>
+        <button type="button" aria-expanded={extraOpen} onClick={() => setExtraOpen(!extraOpen)} className="flex w-full items-center gap-1 text-[14px] font-black leading-5">
+          <span className="shrink-0">5. 추가 조건</span>
+          <span className="shrink-0 text-[12.5px] font-bold text-slate-500">(선택)</span>
+          <span className={cx("ml-auto truncate text-[12px] font-bold", summary ? "text-blue-700" : "text-slate-500")}>{extraOpen ? "" : summary || "중요도 · 기출"}</span>
+          <span className={cx("shrink-0 pl-2 text-[12px] font-bold", extraOpen ? "text-blue-700" : "text-slate-500")}>{extraOpen ? "접기 ▴" : "펼치기 ▾"}</span>
+        </button>
+        {extraOpen && (
+          <div className="mt-[7px] grid gap-[6px] text-[13px] font-bold">
+            <div className={cx("flex items-center gap-[6px]", !book.hasStar && "opacity-40")}>
+              <span className="w-10 shrink-0">중요도</span>
+              {[3, 2, 1].map((star) => (
+                <button key={star} type="button" disabled={!book.hasStar} aria-label={`중요도 별 ${star}개`} aria-pressed={cond.stars.includes(star)} onClick={() => toggle("stars", star)} className={sheetButton(cond.stars.includes(star), "flex-1")}>
+                  <span className={cond.stars.includes(star) ? "text-yellow-300" : "text-amber-500"}>{"★".repeat(star)}</span> {rangeWords.filter((word) => word.star === star).length.toLocaleString()}
+                </button>
+              ))}
+            </div>
+            <div className={cx("flex items-center gap-[6px]", !book.hasExam && "opacity-40")}>
+              <span className="w-10 shrink-0">기출</span>
+              {[[false, "전체 단어"], [true, "기출 단어만"]].map(([value, label]) => <button key={label} type="button" disabled={!book.hasExam} aria-pressed={cond.examOnly === value} onClick={() => change({ examOnly: value })} className={sheetButton(cond.examOnly === value, "flex-1")}>{label}</button>)}
+            </div>
+            <fieldset disabled={examOff} className={cx("grid min-w-0 gap-[6px]", examOff && "opacity-40")}>
+              <div className="flex items-center gap-[6px]">
+                <span className="w-10 shrink-0">연도</span>
+                <SheetNumber label="시작 연도" value={cond.yearFrom || info.yearFrom} min={info.yearFrom} max={info.yearTo} onChange={(yearFrom) => change({ yearFrom })} className="w-[54px]" />
+                <span>~</span>
+                <SheetNumber label="끝 연도" value={cond.yearTo || info.yearTo} min={info.yearFrom} max={info.yearTo} onChange={(yearTo) => change({ yearTo })} className="w-[54px]" />
+                <span className="ml-1 shrink-0">대학</span>
+                <button type="button" onClick={() => setSchoolOpen(true)} className={sheetButton(false, cx("min-w-0 flex-1 truncate", cond.schools.length && "!border-blue-600 !text-blue-700"))}>{cond.schools.length ? (cond.schools.length === 1 ? cond.schools[0] : `${cond.schools.length}곳`) : `전체 ${info.schools.length}곳`} ▾</button>
+              </div>
+              <div className="flex items-center gap-[6px]">
+                <span className="w-10 shrink-0">횟수</span>
+                {[1, 2, 3].map((value) => <button key={value} type="button" aria-pressed={cond.minCount === value} onClick={() => change({ minCount: value })} className={sheetButton(cond.minCount === value, "flex-1")}>{value}번 이상</button>)}
+              </div>
+            </fieldset>
+          </div>
+        )}
+      </section>
+
+      <button type="button" onClick={onMake} className="sticky bottom-0 mt-auto shrink-0 rounded-[10px] bg-slate-900 py-[11px] text-[16px] font-black text-white hover:bg-slate-800">{pickMode === "pick" ? `고른 ${chosenCount}개로 만들기` : "만들기"}</button>
+      {schoolOpen && <SheetSchoolPicker schools={info.schools} selected={cond.schools} onChange={(schools) => change({ schools })} onClose={() => setSchoolOpen(false)} />}
+    </aside>
+  );
+}
+
+// 가운데: 직접 고르기 단어 목록. 보이는 줄만 그려서 6,000단어도 느려지지 않는다.
+const SHEET_ROW_HEIGHT = 35;
+
+function SheetWordList({ words, pool, chosen, setChosen, hasExam, hasStar, onBack }) {
+  const [search, setSearch] = useState("");
+  const [sort, setSort] = useState("day");
+  const [onlyChosen, setOnlyChosen] = useState(false);
+  const [view, setView] = useState({ top: 0, height: 900 });
+  const boxRef = useRef(null);
+  const chosenSet = useMemo(() => new Set(chosen), [chosen]);
+
+  const list = useMemo(() => {
+    const text = search.trim().toLowerCase();
+    const base = onlyChosen ? words.filter((word) => chosenSet.has(word.i)) : pool;
+    const found = text ? base.filter((word) => word.en.toLowerCase().includes(text) || word.ko.includes(text)) : [...base];
+    const order = {
+      star: (a, b) => b.star - a.star,
+      count: (a, b) => b.src.length - a.src.length,
+      recent: (a, b) => (b.src[0]?.[1] || 0) - (a.src[0]?.[1] || 0),
+      abc: (a, b) => a.en.localeCompare(b.en),
+    }[sort];
+    return order ? found.sort(order) : found;
+  }, [words, pool, search, sort, onlyChosen, chosenSet]);
+
+  useEffect(() => {
+    const box = boxRef.current;
+    if (!box) return undefined;
+    const update = () => setView((prev) => (prev.height === box.clientHeight ? prev : { ...prev, height: box.clientHeight }));
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(box);
+    return () => observer.disconnect();
+  }, []);
+
+  const start = Math.max(0, Math.min(Math.floor(view.top / SHEET_ROW_HEIGHT) - 8, list.length - 1));
+  const end = Math.min(list.length, start + Math.ceil(view.height / SHEET_ROW_HEIGHT) + 16);
+  const usable = list.filter(canMakeSheetBlank);
+  const toggle = (index) => setChosen((prev) => (prev.includes(index) ? prev.filter((item) => item !== index) : [...prev, index]));
+  const grid = { display: "grid", gridTemplateColumns: "42px 54px 78px 150px minmax(0, 1fr) minmax(0, 2fr) minmax(0, 1.1fr)", height: SHEET_ROW_HEIGHT, alignItems: "center" };
+  const button = "rounded-[9px] border border-slate-300 bg-white px-[15px] py-[7px] text-[13px] font-bold whitespace-nowrap hover:bg-slate-50";
+
+  return (
+    <main className="flex min-w-0 flex-1 flex-col px-[14px] py-[10px]">
+      <div className="mb-[9px] flex items-center gap-2">
+        <p className="mr-1 whitespace-nowrap text-[16px] font-black">{onlyChosen ? "고른 단어" : "조건에 맞는 단어"} {list.length.toLocaleString()}개</p>
+        <button type="button" aria-pressed={onlyChosen} title="고른 단어만 보기" onClick={() => setOnlyChosen(!onlyChosen)} className={cx(button, "!border-blue-600 !text-blue-700", onlyChosen && "!bg-blue-100")}>{chosen.length.toLocaleString()}개 골랐습니다{onlyChosen ? " · 전체 보기" : ""}</button>
+        <button type="button" onClick={() => setChosen((prev) => [...new Set([...prev, ...usable.map((word) => word.i)])])} className={button}>전체 체크</button>
+        <button type="button" onClick={() => {
+          setChosen([]);
+          setOnlyChosen(false);
+        }} className={button}>전체 해제</button>
+        <span className="flex-1" />
+        <input aria-label="단어 찾기" placeholder="단어 찾기" value={search} onChange={(event) => {
+          setSearch(event.target.value);
+          if (boxRef.current) boxRef.current.scrollTop = 0;
+        }} className={cx(button, "w-[230px] outline-none focus:border-blue-600")} />
+        <select aria-label="정렬" value={sort} onChange={(event) => setSort(event.target.value)} className={button}>
+          {SHEET_SORTS.filter(([id]) => (id !== "star" || hasStar) && ((id !== "count" && id !== "recent") || hasExam)).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+        </select>
+        {onBack && <button type="button" onClick={onBack} className={cx(button, "!border-blue-600 !bg-blue-600 !text-white")}>시험지 보기</button>}
+      </div>
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-slate-200 bg-white">
+        <div ref={boxRef} data-word-list="" onScroll={(event) => {
+          const { scrollTop } = event.currentTarget;
+          setView((prev) => ({ ...prev, top: scrollTop }));
+        }} className="min-h-0 flex-1 overflow-y-scroll">
+          <div style={grid} className="sticky top-0 z-10 border-b border-slate-200 bg-slate-100 text-[13px] font-black [&>span]:px-[10px]">
+            <span /><span>DAY</span><span>중요도</span><span>단어</span><span>뜻</span><span>예문</span><span>기출</span>
+          </div>
+          {!list.length && <p className="p-10 text-center text-[15px] font-bold text-slate-500">{pool.length || onlyChosen ? "찾는 단어가 없습니다" : "DAY를 먼저 골라 주세요"}</p>}
+          <div style={{ height: list.length * SHEET_ROW_HEIGHT, paddingTop: start * SHEET_ROW_HEIGHT, boxSizing: "border-box" }}>
+            {list.slice(start, end).map((word) => {
+              const active = chosenSet.has(word.i);
+              const ready = canMakeSheetBlank(word);
+              return (
+                <div key={word.i} data-word={word.en} role="checkbox" aria-checked={active} aria-disabled={!ready} tabIndex={-1} onClick={() => ready && toggle(word.i)} style={grid} className={cx("border-b border-slate-200 text-[13px] font-semibold [&>span]:truncate [&>span]:px-[10px]", active && "bg-blue-50", ready ? "cursor-pointer" : "opacity-50")}>
+                  <span><i className={cx("flex h-[18px] w-[18px] items-center justify-center rounded-[5px] border-[1.5px]", active ? "border-blue-600 bg-blue-600 text-white" : "border-slate-400 bg-white")}>{active && <Check className="h-3.5 w-3.5" strokeWidth={4} />}</i></span>
+                  <span>{word.day}</span>
+                  <span className="text-amber-500">{"★".repeat(word.star)}</span>
+                  <span className="text-[15px] font-black text-blue-700" title={word.en}>{word.en}</span>
+                  <span title={word.ko}>{word.ko}</span>
+                  <span title={word.ex.join("\n")}>{ready ? word.ex[0] : "빈칸 만들기 불가"}{word.ex.length > 1 && <b className="ml-2 text-slate-400">+{word.ex.length - 1}</b>}</span>
+                  <span className="font-bold text-blue-900" title={formatSheetSources(word.src, 99)}>{formatSheetSources(word.src, 99)}</span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </main>
+  );
+}
+
+// 오른쪽: 출력 설정
+function SheetRight({ settings, setSettings, layout, total, answerPageCount }) {
+  const change = (patch) => setSettings((prev) => ({ ...prev, ...patch }));
+  const sizeKey = settings.fit ? "testFitSize" : "testSize";
+  const answerKey = settings.fit ? "answerFitSize" : "answerSize";
+  const round = (value) => Math.round(value * 10) / 10;
+  const testValue = round(layout.test?.size ?? settings.testSize);
+  const answerValue = round(layout.answer?.size ?? settings.answerSize);
+  const least = total ? Math.ceil(total / SHEET_ANSWER_PAGE_MAX) : 1;
+  const plusActive = settings.answerPages > 4;
+  const toggles = (list) => list.map(([key, label]) => <SheetToggle key={key} label={label} checked={settings[key]} onChange={(value) => change({ [key]: value })} />);
+  const field = "w-full rounded-lg border border-slate-300 px-[9px] py-[6px] text-[13px] font-bold outline-none focus:border-blue-600";
+  return (
+    <aside className="flex w-[276px] shrink-0 flex-col gap-[7px] overflow-y-auto border-l border-slate-200 bg-white p-[10px]">
+      <SheetCard title="제목">
+        <input aria-label="시험지 제목" value={settings.title} onChange={(event) => change({ title: event.target.value })} className={field} />
+        <input aria-label="정답지 제목" value={settings.answerTitle} onChange={(event) => change({ answerTitle: event.target.value })} className={cx(field, "mt-[6px]")} />
+      </SheetCard>
+      <SheetCard title="정답지 설정">
+        <p className="mb-1 text-[12px] font-bold text-slate-500">정답지 쪽 수</p>
+        <button type="button" aria-pressed={!settings.answerPages} onClick={() => change({ answerPages: 0 })} className={sheetButton(!settings.answerPages, "mb-[5px] w-full")}>시험지와 같게</button>
+        <div className="grid grid-cols-5 gap-[5px]">
+          {[1, 2, 3, 4].map((count) => <button key={count} type="button" aria-label={`정답지 ${count}쪽`} aria-pressed={settings.answerPages === count} disabled={count < least || (total > 0 && count > total)} onClick={() => change({ answerPages: count })} className={sheetButton(settings.answerPages === count)}>{count}</button>)}
+          <button type="button" aria-label="정답지 쪽 더하기" disabled={(settings.answerPages || answerPageCount || 1) >= Math.max(5, Math.min(30, total))} onClick={() => change({ answerPages: Math.max(5, least, settings.answerPages + 1) })} className={sheetButton(plusActive)}>{plusActive ? `${settings.answerPages}+` : "+"}</button>
+        </div>
+        <p className="mb-1 mt-[9px] text-[12px] font-bold text-slate-500">오답 표시</p>
+        <div className="grid grid-cols-[1fr_1.1fr_1.4fr] gap-[5px]">
+          {[["off", "끄기"], ["word", "단어만"], ["meaning", "단어 + 뜻"]].map(([id, label]) => <button key={id} type="button" aria-pressed={settings.wrongMode === id} onClick={() => change({ wrongMode: id })} className={sheetButton(settings.wrongMode === id)}>{label}</button>)}
+        </div>
+      </SheetCard>
+      <SheetCard title="시험지 표시">{toggles([["showName", "이름 칸"], ["showScore", "점수 칸"], ["showStar", "중요도 ★"], ["showExam", "기출 정보"], ["showDate", "날짜"], ["showDay", "DAY"], ["showCount", "문제 수"]])}</SheetCard>
+      <SheetCard title="정답지 표시">{toggles([["answerStar", "중요도 ★"], ["answerExam", "기출 정보"], ["answerTranslation", "해석"]])}</SheetCard>
+      <SheetCard title="글자 크기 · 간격">
+        <SheetStepper label="시험지 글자" value={testValue} step={0.5} min={8} max={Math.max(8, round(Math.min(20, layout.test?.limit ?? 20)))} onChange={(value) => change({ [sizeKey]: value })} />
+        <SheetStepper label="시험지 줄 간격" value={settings.testLine} step={0.1} min={1} max={2.2} onChange={(value) => change({ testLine: value })} />
+        <SheetStepper label="정답지 글자" value={answerValue} step={0.5} min={6} max={Math.max(6, round(Math.min(20, layout.answer?.limit ?? 20)))} onChange={(value) => change({ [answerKey]: value })} />
+        <SheetStepper label="정답지 줄 간격" value={settings.answerLine} step={0.1} min={1} max={2.2} onChange={(value) => change({ answerLine: value })} />
+      </SheetCard>
+    </aside>
+  );
+}
+
+function SheetPager({ label, page, count, onMove }) {
+  const button = "px-3 text-[18px] font-black leading-5 disabled:opacity-25";
+  return (
+    <div className="mb-[5px] flex h-5 items-center justify-center text-[13px] font-bold text-slate-600">
+      <button type="button" aria-label={`${label} 이전 쪽`} disabled={page <= 0} onClick={() => onMove(page - 1)} className={button}>‹</button>
+      <span>{label} {page + 1} / {count}쪽</span>
+      <button type="button" aria-label={`${label} 다음 쪽`} disabled={page >= count - 1} onClick={() => onMove(page + 1)} className={button}>›</button>
+    </div>
+  );
+}
+
+function ExampleTestPanel({ onSwitchMode }) {
+  const [book, setBook] = useState(loadSheetBook);
+  const [saved] = useState(() => {
+    const work = loadSheetValue("work");
+    return book ? work || {} : {};
+  });
+  const [settings, setSettings] = useState(() => ({ ...SHEET_DEFAULT_SETTINGS, ...loadSheetValue("settings") }));
+  const [cond, setCond] = useState(() => ({ ...SHEET_DEFAULT_COND, ...saved.cond }));
+  const [pickMode, setPickMode] = useState(saved.pickMode || "random");
+  const [split, setSplit] = useState(saved.split || "auto");
+  const [counts, setCounts] = useState(saved.counts || SHEET_EMPTY_COUNTS);
+  const [plan, setPlan] = useState(saved.plan || [SHEET_EMPTY_COUNTS]);
+  const [planPage, setPlanPage] = useState(0);
+  const [extraOpen, setExtraOpen] = useState(Boolean(saved.extraOpen));
+  const [chosen, setChosen] = useState(saved.chosen || []);
+  const [exam, setExam] = useState(saved.exam || null);
+  const [showList, setShowList] = useState(Boolean(saved.showList));
+  const [testPage, setTestPage] = useState(0);
+  const [answerPage, setAnswerPage] = useState(0);
+  const [picked, setPicked] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [toast, setToast] = useState("");
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [layout, setLayout] = useState({});
+  const [printKind, setPrintKind] = useState("");
+  const [box, setBox] = useState({ width: 1200, height: 800 });
+  const measureRef = useRef(null);
+  const previewRef = useRef(null);
+  const toastTimer = useRef(0);
+
+  const words = book?.words;
+  const info = useMemo(() => getSheetBookInfo(words || []), [words]);
+  const rangeWords = useMemo(() => getSheetRangeWords(words || [], cond), [words, cond]);
+  const filtered = useMemo(() => getSheetPool(words || [], cond), [words, cond]);
+  const pool = useMemo(() => filtered.filter(canMakeSheetBlank), [filtered]);
+  const pagePlan = useMemo(() => getSheetPagePlan(split, counts, plan), [split, counts, plan]);
+  const total = pagePlan.reduce((sum, page) => sum + page.length, 0);
+  const condKey = JSON.stringify([{ ...cond, days: [...cond.days].sort((a, b) => a - b), stars: [...cond.stars].sort(), schools: [...cond.schools].sort() }, pickMode, pagePlan, pickMode === "pick" ? [...chosen].sort((a, b) => a - b) : null]);
+  const isList = pickMode === "pick" && (showList || !exam);
+
+  const notify = (text) => {
+    window.clearTimeout(toastTimer.current);
+    setToast(text);
+    toastTimer.current = window.setTimeout(() => setToast(""), 4500);
+  };
+  useEffect(() => () => window.clearTimeout(toastTimer.current), []);
+
+  useEffect(() => {
+    saveSheetValue("work", book ? { cond, pickMode, split, counts, plan, extraOpen, chosen, exam, showList } : null);
+  }, [book, cond, pickMode, split, counts, plan, extraOpen, chosen, exam, showList]);
+  useEffect(() => {
+    saveSheetValue("settings", settings);
+  }, [settings]);
+
+  const clearWork = (nextInfo) => {
+    setCond({ ...SHEET_DEFAULT_COND, to: nextInfo.maxPos });
+    setPickMode("random");
+    setSplit("auto");
+    setCounts(SHEET_EMPTY_COUNTS);
+    setPlan([SHEET_EMPTY_COUNTS]);
+    setPlanPage(0);
+    setExtraOpen(false);
+    setChosen([]);
+    setExam(null);
+    setShowList(false);
+    setPicked(0);
+    setTestPage(0);
+    setAnswerPage(0);
+  };
+
+  const handleFile = async (file) => {
+    if (!file || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const next = await readSheetFile(file);
+      clearWork(getSheetBookInfo(next.words));
+      setBook(next);
+      saveSheetValue("book", packSheetBook(next));
+      const failed = next.words.filter((word) => !canMakeSheetBlank(word)).length;
+      if (failed) notify(`빈칸을 만들 수 없는 단어 ${failed}개는 문제에 나오지 않습니다`);
+    } catch (readError) {
+      const text = /칸|줄|단어/.test(readError.message || "") ? readError.message : "엑셀 파일을 읽지 못했습니다. xlsx 파일인지 확인해 주세요.";
+      if (book) notify(text);
+      else setError(text);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleMake = () => {
+    const chosenWords = pickMode === "pick" ? chosen.map((index) => words[index]) : null;
+    if (!chosenWords && !cond.days.length) return notify("DAY를 먼저 골라 주세요");
+    if (!total) return notify("문제 수를 먼저 적어 주세요");
+    if (chosenWords && !chosen.length) return notify("단어를 먼저 골라 주세요");
+    if (chosenWords && chosen.length !== total) return notify(chosen.length > total ? `고른 단어가 문제 수보다 ${chosen.length - total}개 많습니다. 문제 수를 맞춰 주세요` : `고른 단어가 문제 수보다 ${total - chosen.length}개 모자랍니다. 단어를 더 고르거나 문제 수를 줄여 주세요`);
+    if (!chosenWords && cond.from > cond.to) return notify("번호 범위를 확인해 주세요. 시작 번호가 끝 번호보다 큽니다");
+    if (!chosenWords && !pool.length) return notify("조건에 맞는 단어가 없습니다. 조건을 줄여 주세요");
+    const snapshot = { ...cond };
+    if (chosenWords) snapshot.days = [...new Set([...chosenWords.map((word) => word.day)])];
+    const made = makeSheetExam({ words, cond: snapshot, pagePlan, chosen: chosenWords });
+    setExam({ ...made, key: condKey, dayLabel: formatSheetDays(chosenWords ? snapshot.days : cond.days), pick: chosenWords ? cond : null });
+    setShowList(false);
+    setPicked(0);
+    setTestPage(0);
+    setAnswerPage(0);
+    setToast("");
+    if (made.made < made.asked) notify(`${made.asked}문제 중 ${made.made}문제만 만들었습니다. 조건에 맞는 단어가 모자랍니다`);
+    return undefined;
+  };
+
+  const handleRedraw = () => {
+    const again = makeSheetExam({
+      words,
+      cond: exam.cond,
+      pagePlan: exam.pages.map((page) => page.items.map((item) => item.type)),
+      chosen: exam.pick ? exam.pages.flatMap((page) => page.items.map((item) => words[item.w])) : null,
+    });
+    setExam({ ...exam, pages: again.pages, id: again.id });
+    setPicked(0);
+  };
+
+  const handleChange = (kind) => {
+    const pageIndex = exam.pages.findIndex((_, index) => picked <= exam.pages.slice(0, index + 1).reduce((sum, page) => sum + page.items.length, 0));
+    const before = exam.pages.slice(0, pageIndex).reduce((sum, page) => sum + page.items.length, 0);
+    const source = exam.pick ? { ...exam, cond: { ...exam.cond, ...exam.pick, days: exam.cond.days } } : exam;
+    const next = changeSheetQuestion({ words, exam: source, pageIndex, itemIndex: picked - before - 1, kind });
+    if (!next) return notify("조건에 맞는 다른 단어가 없습니다");
+    setExam({ ...next, cond: exam.cond });
+    return undefined;
+  };
+
+  const handleReset = () => {
+    setConfirmOpen(false);
+    clearWork(info);
+    notify("처음부터 시작합니다");
+  };
+
+  // 시험지와 정답지에 들어갈 줄
+  const testPages = useMemo(() => {
+    let no = 0;
+    return (exam?.pages || []).map((page, index) => ({
+      no: index + 1,
+      bank: page.bank,
+      rows: page.items.map((item) => {
+        no += 1;
+        return { no, item, page: index + 1, bank: page.bank };
+      }),
+    }));
+  }, [exam]);
+  const answerPages = useMemo(() => splitSheetAnswers(testPages.flatMap((page) => page.rows), testPages, settings.answerPages), [testPages, settings.answerPages]);
+  const made = testPages.reduce((sum, page) => sum + page.rows.length, 0);
+  const metaText = exam ? [settings.showDate && getTodayKoreanString(), settings.showDay && exam.dayLabel, settings.showCount && `${made}문항`].filter(Boolean) : [];
+
+  // A4에 맞추기: 문제나 설정이 바뀔 때마다 다시 잰다.
+  const measure = () => {
+    const root = measureRef.current;
+    if (!root) return;
+    const test = measureSheetPages([...root.querySelectorAll('[data-sheet-page="test"]')], { wanted: settings.fit ? settings.testFitSize ?? 17 : settings.testSize, max: settings.fit ? 17 : 20, fill: settings.fit });
+    const answer = measureSheetPages([...root.querySelectorAll('[data-sheet-page="answer"]')], { wanted: settings.fit ? settings.answerFitSize ?? 15.5 : settings.answerSize, max: settings.fit ? 15.5 : 20, fill: settings.fit });
+    if (test && answer) setLayout((prev) => (JSON.stringify(prev) === JSON.stringify({ test, answer }) ? prev : { test, answer }));
+  };
+  useLayoutEffect(measure, [exam, settings, isList]); // eslint-disable-line
+  useEffect(() => {
+    let alive = true;
+    document.fonts?.ready.then(() => alive && measure());
+    return () => {
+      alive = false;
+    };
+  }, [exam?.id]); // eslint-disable-line
+
+  useEffect(() => {
+    const node = previewRef.current;
+    if (!node) return undefined;
+    const update = () => node.clientWidth && setBox((prev) => (prev.width === node.clientWidth && prev.height === node.clientHeight ? prev : { width: node.clientWidth, height: node.clientHeight }));
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, [Boolean(exam), isList, Boolean(book)]); // eslint-disable-line
+
+  // 인쇄: 화면에 보이는 쪽과 같은 것을 A4 크기로 내보낸다.
+  useEffect(() => {
+    if (!printKind) return undefined;
+    const oldTitle = document.title;
+    const finish = () => setPrintKind("");
+    window.addEventListener("afterprint", finish);
+    let alive = true;
+    Promise.resolve(document.fonts?.ready).then(() => window.setTimeout(() => {
+      if (!alive) return;
+      document.title = `${printKind === "answer" ? settings.answerTitle : settings.title}_${exam.dayLabel}_${made}문제`.replace(/[\\/:*?"<>|]/g, "");
+      window.print();
+    }, 80));
+    return () => {
+      alive = false;
+      document.title = oldTitle;
+      window.removeEventListener("afterprint", finish);
+    };
+  }, [printKind]); // eslint-disable-line
+
+  const safeTest = Math.min(testPage, Math.max(0, testPages.length - 1));
+  const safeAnswer = Math.min(answerPage, Math.max(0, answerPages.length - 1));
+  const movePage = (kind, next) => {
+    setPicked(0);
+    const same = testPages.length === answerPages.length;
+    if (kind === "test" || same) setTestPage(next);
+    if (kind === "answer" || same) setAnswerPage(next);
+  };
+  const scale = Math.max(0.4, Math.min((box.width - 70) / 2 / SHEET_WIDTH, (box.height - 46) / SHEET_HEIGHT));
+  const pickedItem = testPages[safeTest]?.rows.find((row) => row.no === picked)?.item;
+  const canChangeExample = pickedItem && getSheetBlanks(words[pickedItem.w]).filter(Boolean).length > 1;
+  const toolClass = { background: "#2563eb", color: "#ffffff", borderRadius: "8px", padding: "7px 13px", fontSize: "15px", fontWeight: 900, boxShadow: "0 2px 8px rgba(0,0,0,.28)", whiteSpace: "nowrap" };
+  const tools = (
+    <div style={{ position: "absolute", right: "10px", top: "-25px", display: "flex", gap: "5px", zIndex: 5 }} onClick={(event) => event.stopPropagation()}>
+      <button type="button" style={toolClass} onClick={() => handleChange("word")}>↻ 다른 단어로</button>
+      {canChangeExample && <button type="button" style={toolClass} onClick={() => handleChange("example")}>다른 예문으로</button>}
+    </div>
+  );
+  const renderTest = (page, extra) => <SheetTestPage key={page.no} page={page} pageCount={testPages.length} metaText={metaText} words={words} settings={settings} fit={layout.test?.pages[page.no - 1]} {...extra} />;
+  const renderAnswer = (rows, index) => <SheetAnswerPage key={index} rows={rows} pageNo={index + 1} pageCount={answerPages.length} metaText={metaText} words={words} settings={settings} fit={layout.answer?.pages[index]} />;
+  const barButton = "rounded-[9px] border px-[15px] py-[7px] text-[13px] font-bold whitespace-nowrap";
+  const headButton = "rounded-lg border border-white/50 px-[14px] py-[5px] text-[12.5px] font-bold text-white hover:bg-white/15";
+  const isStale = exam && exam.key !== condKey;
+
+  return (
+    <div className="flex h-screen min-h-[640px] min-w-[1180px] flex-col bg-[#eef2f7] text-slate-900" style={{ letterSpacing: "-0.02em" }}>
+      <header className="flex h-[46px] shrink-0 items-center gap-2 bg-gradient-to-r from-blue-900 via-blue-600 to-sky-500 px-[18px] text-white">
+        <h1 className="text-[17px] font-black">예문 테스트지 생성 프로그램</h1>
+        <span className="rounded-[5px] bg-white/20 px-[7px] py-[1px] text-[11px] font-bold">v2.0</span>
+        <span className="flex-1" />
+        {book && <button type="button" onClick={() => setConfirmOpen(true)} className={headButton}>새로 시작</button>}
+        <button type="button" onClick={onSwitchMode} className={headButton}>이전 방식</button>
+      </header>
+
+      {!book ? <SheetUpload busy={busy} error={error} onFile={handleFile} /> : (
+        <div className="flex min-h-0 flex-1">
+          <SheetLeft book={book} info={info} cond={cond} setCond={setCond} pool={pool} rangeWords={rangeWords} pickMode={pickMode} setPickMode={(mode) => {
+            setPickMode(mode);
+            setShowList(mode === "pick");
+          }} split={split} setSplit={setSplit} counts={counts} setCounts={setCounts} plan={plan} setPlan={setPlan} planPage={Math.min(planPage, plan.length - 1)} setPlanPage={setPlanPage} extraOpen={extraOpen} setExtraOpen={setExtraOpen} chosenCount={chosen.length} total={total} pageCount={pagePlan.length} onMake={handleMake} onFile={handleFile} notify={notify} />
+
+          {isList ? <SheetWordList words={words} pool={filtered} chosen={chosen} setChosen={setChosen} hasExam={book.hasExam} hasStar={book.hasStar} onBack={exam ? () => setShowList(false) : null} /> : (
+            <main className="flex min-w-0 flex-1 flex-col px-[14px] py-[10px]">
+              <div className="mb-[9px] flex h-[35px] items-center gap-2">
+                {exam ? (
+                  <>
+                    <p className="truncate text-[16px] font-black" title={exam.dayLabel}>{exam.dayLabel} · {made}문제 · A4 {testPages.length}쪽</p>
+                    <button type="button" onClick={handleRedraw} className={cx(barButton, "border-slate-300 bg-white hover:bg-slate-50")}>↻ 다시 뽑기</button>
+                    {pickMode === "pick" && <button type="button" onClick={() => setShowList(true)} className={cx(barButton, "border-blue-600 bg-white text-blue-700 hover:bg-blue-50")}>단어 목록</button>}
+                    <span className="flex-1" />
+                    {settings.fit && <span className="whitespace-nowrap rounded-full bg-emerald-100 px-3 py-[5px] text-[12.5px] font-bold text-emerald-700">A4 꽉 채움 적용 중</span>}
+                    <button type="button" aria-pressed={settings.fit} onClick={() => setSettings((prev) => ({ ...prev, fit: !prev.fit, testFitSize: null, answerFitSize: null }))} className={cx(barButton, "border-emerald-600 bg-emerald-600 text-white hover:bg-emerald-700")}>A4 꽉 채우기</button>
+                    <button type="button" onClick={() => setPrintKind("test")} className={cx(barButton, "border-blue-600 bg-blue-600 text-white hover:bg-blue-700")}>시험지 인쇄 / PDF</button>
+                    <button type="button" onClick={() => setPrintKind("answer")} className={cx(barButton, "border-violet-600 bg-violet-600 text-white hover:bg-violet-700")}>정답지 인쇄 / PDF</button>
+                  </>
+                ) : <p className="text-[16px] font-black">시험지 · 정답지 미리보기</p>}
+              </div>
+              {(isStale || (exam && exam.made < exam.asked)) && (
+                <p className="mb-[9px] shrink-0 rounded-lg border border-amber-300 bg-amber-50 px-3 py-[6px] text-[13px] font-bold text-amber-800">
+                  {isStale ? "조건이 바뀌었습니다. 왼쪽 아래 버튼을 누르면 바뀐 조건으로 만듭니다" : `${exam.asked}문제 중 ${exam.made}문제만 만들었습니다. 조건에 맞는 단어가 모자랍니다`}
+                </p>
+              )}
+              <div ref={previewRef} className="min-h-0 flex-1 overflow-auto rounded-xl bg-[#d9e1ec]">
+                {exam ? (
+                  <div className="flex min-w-fit justify-center gap-[26px] px-4 py-[10px]">
+                    {[["시험지", "test", safeTest, testPages.length], ["정답지", "answer", safeAnswer, answerPages.length]].map(([label, kind, page, count]) => (
+                      <div key={kind} style={{ width: SHEET_WIDTH * scale }}>
+                        <SheetPager label={label} page={page} count={count} onMove={(next) => movePage(kind, next)} />
+                        <div data-preview={kind} className="bg-white shadow-lg" style={{ width: SHEET_WIDTH * scale, height: SHEET_HEIGHT * scale }}>
+                          <div style={{ width: SHEET_WIDTH, height: SHEET_HEIGHT, transform: `scale(${scale})`, transformOrigin: "0 0" }}>
+                            {kind === "test"
+                              ? testPages[page] && renderTest(testPages[page], { picked, tools, onPick: (row) => setPicked((prev) => (prev === row.no ? 0 : row.no)) })
+                              : answerPages[page] && renderAnswer(answerPages[page], page)}
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : <p className="flex h-full items-center justify-center text-[18px] font-black text-slate-500">DAY와 문제 수를 정하고 [만들기]를 눌러 주세요</p>}
+              </div>
+            </main>
+          )}
+          {!isList && <SheetRight settings={settings} setSettings={setSettings} layout={layout} total={made} answerPageCount={answerPages.length} />}
+        </div>
+      )}
+
+      {exam && words && !isList && (
+        <div ref={measureRef} aria-hidden="true" data-sheet-measure="" style={{ position: "fixed", left: -10000, top: 0, width: SHEET_WIDTH, height: 10, overflow: "hidden", visibility: "hidden", pointerEvents: "none" }}>
+          {testPages.map((page) => renderTest(page))}
+          {answerPages.map(renderAnswer)}
+        </div>
+      )}
+      {toast && <div role="status" className="pointer-events-none fixed bottom-6 left-1/2 z-50 -translate-x-1/2 whitespace-nowrap rounded-full bg-slate-900 px-6 py-3 text-[14px] font-black text-white shadow-xl">{toast}</div>}
+      {confirmOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40">
+          <div role="dialog" aria-label="새로 시작" className="w-[420px] rounded-2xl bg-white p-6 text-center shadow-2xl">
+            <p className="text-[20px] font-black">새로 시작할까요?</p>
+            <p className="mt-2 text-[14px] font-bold text-slate-600">조건과 시험지만 비웁니다. 올린 엑셀은 그대로 남습니다.</p>
+            <div className="mt-5 grid grid-cols-2 gap-2">
+              <button type="button" onClick={() => setConfirmOpen(false)} className={sheetButton(false, "!py-[10px] !text-[15px]")}>취소</button>
+              <button type="button" onClick={handleReset} className={sheetButton(true, "!py-[10px] !text-[15px]")}>비우고 시작</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {busy && book && <div className="fixed inset-0 z-50 flex items-center justify-center bg-white/70 text-[24px] font-black"><Loader2 className="mr-3 h-8 w-8 animate-spin text-blue-600" />엑셀을 읽는 중입니다</div>}
+      {printKind && createPortal(
+        <div className="sheet-print-root">
+          <style>{`
+            @page { size: A4; margin: 0; }
+            @media screen { .sheet-print-root { position: fixed; left: -10000px; top: 0; width: 794px; height: 10px; overflow: hidden; } }
+            @media print {
+              html, body { display: block !important; margin: 0 !important; padding: 0 !important; width: 210mm !important; height: auto !important; min-height: 0 !important; overflow: visible !important; background: #ffffff !important; }
+              body > *:not(.sheet-print-root) { display: none !important; }
+              .sheet-print-root, .sheet-print-root * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+              .sheet-print-page { width: 210mm; height: 296.9mm; overflow: hidden; break-after: page; break-inside: avoid; }
+              .sheet-print-page:last-child { break-after: auto; }
+            }
+          `}</style>
+          {(printKind === "answer" ? answerPages.map(renderAnswer) : testPages.map((page) => renderTest(page))).map((page) => <div key={page.key} className="sheet-print-page">{page}</div>)}
+        </div>,
+        document.body
+      )}
+    </div>
+  );
+}
+
+// 새 방식이 먼저 나오고, [이전 방식]을 누르면 원래 프로그램이 그대로 나온다. 두 화면 모두 남겨 두어 하던 작업이 지워지지 않는다.
 export default function ExamContextExtractorPanel() {
+  const [mode, setMode] = useState("new");
+  const [classicOpened, setClassicOpened] = useState(false);
+
+  return (
+    <>
+      <div style={{ display: mode === "new" ? "block" : "none" }}>
+        <ExampleTestPanel onSwitchMode={() => {
+          setClassicOpened(true);
+          setMode("classic");
+        }} />
+      </div>
+      {classicOpened && (
+        <div style={{ display: mode === "classic" ? "block" : "none" }}>
+          <ClassicContextPanel onSwitchMode={() => setMode("new")} />
+        </div>
+      )}
+    </>
+  );
+}
+
+// 이전 방식: 엑셀 + PDF에서 문맥을 찾는 원래 프로그램
+function ClassicContextPanel({ onSwitchMode }) {
   const [activeStep, setActiveStep] = useState("upload");
   const [sourceMode, setSourceMode] = useState("exam");
 
@@ -4078,6 +5736,9 @@ export default function ExamContextExtractorPanel() {
             <button className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-bold text-slate-700">
               <HelpCircle className="h-4 w-4" />
               사용 방법
+            </button>
+            <button type="button" onClick={onSwitchMode} className="rounded-xl border border-blue-600 bg-blue-600 px-4 py-2 text-sm font-bold text-white">
+              새 방식
             </button>
           </div>
         </div>

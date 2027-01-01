@@ -3601,6 +3601,7 @@ const SHEET_DEFAULT_SETTINGS = {
   answerSize: 12.5,
   answerFitSize: null,
   answerLine: 1.5,
+  optionRows: "two",
 };
 const SHEET_COLUMNS = {
   no: ["번호", "No", "no."],
@@ -4182,6 +4183,23 @@ function SheetSentence({ parts, render }) {
 
 const SheetStars = ({ count }) => (count ? <span style={{ color: "#f59e0b", whiteSpace: "nowrap" }}>{"★".repeat(count)}</span> : null);
 
+// 보기 4개. 한 줄을 고르면 4칸을 같은 너비로 놓고, 긴 보기가 안 들어가는 문제만 ①② / ③④ 두 줄로 내려간다.
+function SheetOptions({ options, words, oneRow }) {
+  const text = { paddingLeft: "3px", fontSize: sheetFont(0.93), fontWeight: 700, color: "#334155" };
+  const rowGap = "calc(1px + var(--p) / 4)";
+  const show = (option, index) => <span key={option} style={oneRow ? { whiteSpace: "nowrap" } : undefined}>{toCircleNumber(index + 1)} {words[option].en}</span>;
+  if (!oneRow) return <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", columnGap: "12px", rowGap, ...text }}>{options.map(show)}</div>;
+  return (
+    <div data-one-row="" style={{ display: "flex", flexWrap: "wrap", columnGap: "12px", rowGap, ...text }}>
+      {[0, 2].map((start) => (
+        <div key={start} style={{ flex: "1 1 calc(50% - 6px)", minWidth: "max-content", display: "grid", gridTemplateColumns: "1fr 1fr", columnGap: "12px" }}>
+          {options.slice(start, start + 2).map((option, index) => show(option, start + index))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function SheetQuestion({ row, words, settings, grow, picked, onPick, tools }) {
   const { item, no } = row;
   const word = words[item.w];
@@ -4223,9 +4241,7 @@ function SheetQuestion({ row, words, settings, grow, picked, onPick, tools }) {
           {item.type === "choice" && guide("다음 글의 빈칸에 들어갈 말로 가장 적절한 것을 고르시오.")}
           {sentence}
           {item.type === "replace" && guide("밑줄 친 단어를 문맥상 가장 적절한 단어로 바꾸면?")}
-          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", columnGap: "12px", rowGap: "calc(1px + var(--p) / 4)", paddingLeft: "3px", fontSize: sheetFont(0.93), fontWeight: 700, color: "#334155" }}>
-            {item.options.map((option, index) => <span key={option}>{toCircleNumber(index + 1)} {words[option].en}</span>)}
-          </div>
+          <SheetOptions options={item.options} words={words} oneRow={settings.optionRows === "one"} />
         </>
       )}
     </div>
@@ -4456,7 +4472,7 @@ function SheetNumber({ label, value, onChange, onEnter, min = 0, max = 999, deci
 
 function SheetToggle({ label, checked, onChange }) {
   return (
-    <button type="button" role="switch" aria-checked={checked} aria-label={label} onClick={() => onChange(!checked)} className="flex w-full items-center justify-between py-[3px] text-[13px] font-bold">
+    <button type="button" role="switch" aria-checked={checked} aria-label={label} onClick={() => onChange(!checked)} className="flex w-full items-center justify-between py-[1px] text-[13px] font-bold">
       <span>{label}</span>
       <span className={cx("relative h-[19px] w-[34px] rounded-full transition", checked ? "bg-blue-600" : "bg-slate-300")}>
         <span className={cx("absolute top-[2px] h-[15px] w-[15px] rounded-full bg-white transition-all", checked ? "left-[17px]" : "left-[2px]")} />
@@ -4468,7 +4484,7 @@ function SheetToggle({ label, checked, onChange }) {
 function SheetStepper({ label, value, step, min, max, onChange }) {
   const move = (direction) => onChange(clamp(Math.round((value + step * direction) * 100) / 100, min, max));
   return (
-    <div className="flex items-center justify-between py-[3px] text-[13px] font-bold">
+    <div className="flex items-center justify-between py-[1px] text-[13px] font-bold">
       <span>{label}</span>
       <span className="flex items-center gap-1">
         <button type="button" aria-label={`${label} 줄이기`} disabled={value <= min} onClick={() => move(-1)} className={sheetButton(false, "!w-7 !py-[1px]")}>-</button>
@@ -4569,6 +4585,7 @@ function SheetLeft({ book, info, cond, setCond, pool, rangeWords, pickMode, setP
     if (value > room) notify(`한 쪽에는 ${SHEET_PAGE_MAX}문제까지 넣을 수 있습니다`);
     setPlan((prev) => prev.map((page, index) => (index === planPage ? { ...page, [id]: Math.min(value, room) } : page)));
   };
+  const resetExtra = () => change({ stars: [], examOnly: false, yearFrom: 0, yearTo: 0, schools: [], minCount: 1 });
   const resetCounts = () => {
     setCounts(SHEET_EMPTY_COUNTS);
     setPlan([SHEET_EMPTY_COUNTS]);
@@ -4657,12 +4674,15 @@ function SheetLeft({ book, info, cond, setCond, pool, rangeWords, pickMode, setP
       </SheetCard>
 
       <section className={cx("shrink-0 rounded-xl border bg-white px-[11px] py-2", extraOpen || summary ? "border-blue-300" : "border-slate-200")}>
-        <button type="button" aria-expanded={extraOpen} onClick={() => setExtraOpen(!extraOpen)} className="flex w-full items-center gap-1 text-[14px] font-black leading-5">
-          <span className="shrink-0">5. 추가 조건</span>
-          <span className="shrink-0 text-[12.5px] font-bold text-slate-500">(선택)</span>
-          <span className={cx("ml-auto truncate text-[12px] font-bold", summary ? "text-blue-700" : "text-slate-500")}>{extraOpen ? "" : summary || "중요도 · 기출"}</span>
-          <span className={cx("shrink-0 pl-2 text-[12px] font-bold", extraOpen ? "text-blue-700" : "text-slate-500")}>{extraOpen ? "접기 ▴" : "펼치기 ▾"}</span>
-        </button>
+        <div className="flex items-center gap-2">
+          <button type="button" aria-expanded={extraOpen} onClick={() => setExtraOpen(!extraOpen)} className="flex min-w-0 flex-1 items-center gap-1 text-[14px] font-black leading-5">
+            <span className="shrink-0">5. 추가 조건</span>
+            <span className="shrink-0 text-[12.5px] font-bold text-slate-500">(선택)</span>
+            <span title={summary} className={cx("ml-auto truncate text-[12px] font-bold", summary ? "text-blue-700" : "text-slate-500")}>{extraOpen ? "" : summary || "중요도 · 기출"}</span>
+            <span className={cx("shrink-0 pl-2 text-[12px] font-bold", extraOpen ? "text-blue-700" : "text-slate-500")}>{extraOpen ? "접기 ▴" : "펼치기 ▾"}</span>
+          </button>
+          {(extraOpen || summary) && <button type="button" aria-label="추가 조건 초기화" onClick={resetExtra} className={sheetButton(false, "shrink-0 !px-[10px] !py-0 !text-[12px] leading-[18px]")}>초기화</button>}
+        </div>
         {extraOpen && (
           <div className="mt-[7px] grid gap-[6px] text-[13px] font-bold">
             <div className={cx("flex items-center gap-[6px]", !book.hasStar && "opacity-40")}>
@@ -4807,7 +4827,7 @@ function SheetRight({ settings, setSettings, layout, total, answerPageCount }) {
   const toggles = (list) => list.map(([key, label]) => <SheetToggle key={key} label={label} checked={settings[key]} onChange={(value) => change({ [key]: value })} />);
   const field = "w-full rounded-lg border border-slate-300 px-[9px] py-[6px] text-[13px] font-bold outline-none focus:border-blue-600";
   return (
-    <aside className="flex w-[276px] shrink-0 flex-col gap-[7px] overflow-y-auto border-l border-slate-200 bg-white p-[10px]">
+    <aside className="flex w-[276px] shrink-0 flex-col gap-[5px] overflow-y-auto border-l border-slate-200 bg-white px-[10px] py-[7px] [&>section]:py-[6px]">
       <SheetCard title="제목">
         <input aria-label="시험지 제목" value={settings.title} onChange={(event) => change({ title: event.target.value })} className={field} />
         <input aria-label="정답지 제목" value={settings.answerTitle} onChange={(event) => change({ answerTitle: event.target.value })} className={cx(field, "mt-[6px]")} />
@@ -4824,7 +4844,14 @@ function SheetRight({ settings, setSettings, layout, total, answerPageCount }) {
           {[["off", "끄기"], ["word", "단어만"], ["meaning", "단어 + 뜻"]].map(([id, label]) => <button key={id} type="button" aria-pressed={settings.wrongMode === id} onClick={() => change({ wrongMode: id })} className={sheetButton(settings.wrongMode === id)}>{label}</button>)}
         </div>
       </SheetCard>
-      <SheetCard title="시험지 표시">{toggles([["showName", "이름 칸"], ["showScore", "점수 칸"], ["showStar", "중요도 ★"], ["showExam", "기출 정보"], ["showDate", "날짜"], ["showDay", "DAY"], ["showCount", "문제 수"]])}</SheetCard>
+      <SheetCard title="시험지 표시">{toggles([["showName", "이름 칸"], ["showScore", "점수 칸"], ["showStar", "중요도 ★"], ["showExam", "기출 정보"], ["showDate", "날짜"], ["showDay", "DAY"], ["showCount", "문제 수"]])}
+        <div className="flex items-center justify-between pt-[2px] text-[13px] font-bold">
+          <span>보기 배치</span>
+          <span className="flex gap-1">
+            {[["two", "두 줄"], ["one", "한 줄"]].map(([id, label]) => <button key={id} type="button" aria-label={`보기 ${label}`} aria-pressed={settings.optionRows === id} onClick={() => change({ optionRows: id })} className={sheetButton(settings.optionRows === id, "!px-3 !py-[2px]")}>{label}</button>)}
+          </span>
+        </div>
+      </SheetCard>
       <SheetCard title="정답지 표시">{toggles([["answerStar", "중요도 ★"], ["answerExam", "기출 정보"], ["answerTranslation", "해석"]])}</SheetCard>
       <SheetCard title="글자 크기 · 간격">
         <SheetStepper label="시험지 글자" value={testValue} step={0.5} min={8} max={Math.max(8, round(Math.min(20, layout.test?.limit ?? 20)))} onChange={(value) => change({ [sizeKey]: value })} />
@@ -4837,12 +4864,24 @@ function SheetRight({ settings, setSettings, layout, total, answerPageCount }) {
 }
 
 function SheetPager({ label, page, count, onMove }) {
-  const button = "px-3 text-[18px] font-black leading-5 disabled:opacity-25";
+  const button = "px-2 pb-1 text-[28px] font-black leading-[26px] hover:text-blue-700 disabled:opacity-25";
   return (
-    <div className="mb-[5px] flex h-5 items-center justify-center text-[13px] font-bold text-slate-600">
+    <div className="mb-[4px] flex h-[30px] items-center justify-center whitespace-nowrap text-[15px] font-black text-slate-700">
       <button type="button" aria-label={`${label} 이전 쪽`} disabled={page <= 0} onClick={() => onMove(page - 1)} className={button}>‹</button>
       <span>{label} {page + 1} / {count}쪽</span>
       <button type="button" aria-label={`${label} 다음 쪽`} disabled={page >= count - 1} onClick={() => onMove(page + 1)} className={button}>›</button>
+    </div>
+  );
+}
+
+// 시험지와 정답지를 같이 넘기는 가운데 큰 버튼
+function SheetPagerBoth({ page, count, onMove }) {
+  const button = "h-full px-4 pb-1 text-[30px] font-black leading-[26px] hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-40";
+  return (
+    <div className="absolute left-1/2 top-[7px] z-10 flex h-[32px] -translate-x-1/2 items-center overflow-hidden whitespace-nowrap rounded-full bg-blue-600 text-white shadow-md">
+      <button type="button" aria-label="둘 다 이전 쪽" title="시험지와 정답지를 같이 넘깁니다" disabled={page <= 0} onClick={() => onMove(page - 1)} className={button}>‹</button>
+      <span className="text-[18px] font-black">{page + 1} / {count}쪽</span>
+      <button type="button" aria-label="둘 다 다음 쪽" title="시험지와 정답지를 같이 넘깁니다" disabled={page >= count - 1} onClick={() => onMove(page + 1)} className={button}>›</button>
     </div>
   );
 }
@@ -5051,12 +5090,13 @@ function ExampleTestPanel({ onSwitchMode }) {
   const safeTest = Math.min(testPage, Math.max(0, testPages.length - 1));
   const safeAnswer = Math.min(answerPage, Math.max(0, answerPages.length - 1));
   const movePage = (kind, next) => {
-    setPicked(0);
-    const same = testPages.length === answerPages.length;
-    if (kind === "test" || same) setTestPage(next);
-    if (kind === "answer" || same) setAnswerPage(next);
+    if (kind !== "answer") {
+      setPicked(0);
+      setTestPage(Math.min(next, testPages.length - 1));
+    }
+    if (kind !== "test") setAnswerPage(Math.min(next, answerPages.length - 1));
   };
-  const scale = Math.max(0.4, Math.min((box.width - 70) / 2 / SHEET_WIDTH, (box.height - 46) / SHEET_HEIGHT));
+  const scale = Math.max(0.4, Math.min((box.width - 70) / 2 / SHEET_WIDTH, (box.height - 51) / SHEET_HEIGHT));
   const pickedItem = testPages[safeTest]?.rows.find((row) => row.no === picked)?.item;
   const canChangeExample = pickedItem && getSheetBlanks(words[pickedItem.w]).filter(Boolean).length > 1;
   const toolClass = { background: "#2563eb", color: "#ffffff", borderRadius: "8px", padding: "7px 13px", fontSize: "15px", fontWeight: 900, boxShadow: "0 2px 8px rgba(0,0,0,.28)", whiteSpace: "nowrap" };
@@ -5076,7 +5116,7 @@ function ExampleTestPanel({ onSwitchMode }) {
     <div className="flex h-screen min-h-[640px] min-w-[1180px] flex-col bg-[#eef2f7] text-slate-900" style={{ letterSpacing: "-0.02em" }}>
       <header className="flex h-[46px] shrink-0 items-center gap-2 bg-gradient-to-r from-blue-900 via-blue-600 to-sky-500 px-[18px] text-white">
         <h1 className="text-[17px] font-black">예문 테스트지 생성 프로그램</h1>
-        <span className="rounded-[5px] bg-white/20 px-[7px] py-[1px] text-[11px] font-bold">v2.0</span>
+        <span className="rounded-[5px] bg-white/20 px-[7px] py-[1px] text-[11px] font-bold">v2.1</span>
         <span className="flex-1" />
         {book && <button type="button" onClick={() => setConfirmOpen(true)} className={headButton}>새로 시작</button>}
         <button type="button" onClick={onSwitchMode} className={headButton}>이전 방식</button>
@@ -5112,7 +5152,8 @@ function ExampleTestPanel({ onSwitchMode }) {
               )}
               <div ref={previewRef} className="min-h-0 flex-1 overflow-auto rounded-xl bg-[#d9e1ec]">
                 {exam ? (
-                  <div className="flex min-w-fit justify-center gap-[26px] px-4 py-[10px]">
+                  <div className="relative flex min-w-fit justify-center gap-[26px] px-4 py-[8px]">
+                    <SheetPagerBoth page={testPages.length >= answerPages.length ? safeTest : safeAnswer} count={Math.max(testPages.length, answerPages.length)} onMove={(next) => movePage("both", next)} />
                     {[["시험지", "test", safeTest, testPages.length], ["정답지", "answer", safeAnswer, answerPages.length]].map(([label, kind, page, count]) => (
                       <div key={kind} style={{ width: SHEET_WIDTH * scale }}>
                         <SheetPager label={label} page={page} count={count} onMove={(next) => movePage(kind, next)} />

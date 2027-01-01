@@ -3588,9 +3588,10 @@ const SHEET_DEFAULT_SETTINGS = {
   showScore: true,
   showStar: false,
   showExam: false,
-  showDate: true,
+  showDate: false,
   showDay: true,
-  showCount: true,
+  showPage: false,
+  showCount: false,
   answerStar: true,
   answerExam: true,
   answerTranslation: true,
@@ -4144,7 +4145,54 @@ function splitSheetAnswers(rows, pages, setting) {
 const sheetFont = (ratio) => `calc(var(--f) * ${ratio})`;
 const SHEET_CARD = { border: "1px solid #cbd5e1", borderRadius: "10px", display: "flex", flexDirection: "column", justifyContent: "space-evenly", boxSizing: "border-box", position: "relative", minWidth: 0 };
 
-function SheetFrame({ kind, title, metaText, boxes, fit, top, columns, children }) {
+const SHEET_TITLE_SIZE = 23;
+const SHEET_NOTE_SIZE = 15;
+
+// 시험지 제목과 그 오른쪽의 DAY, 쪽수. 이름, 점수 칸은 그대로 두고 자리가 모자라면 제목, DAY 순서로 글자만 줄인다.
+function SheetTitle({ title, note }) {
+  const titleRef = useRef(null);
+  const noteRef = useRef(null);
+  useLayoutEffect(() => {
+    const node = titleRef.current;
+    const noteNode = noteRef.current;
+    const isOver = () => node.scrollWidth > node.clientWidth;
+    const shrink = (target, from, min) => {
+      let now = from;
+      target.style.fontSize = `${now}px`;
+      while (isOver() && now > min) {
+        now -= 1;
+        target.style.fontSize = `${now}px`;
+      }
+      return now;
+    };
+    Object.assign(node.style, { flexShrink: 1, maxWidth: "none", whiteSpace: "nowrap", lineHeight: "27.6px" });
+    if (noteNode) Object.assign(noteNode.style, { fontSize: `${SHEET_NOTE_SIZE}px`, flexShrink: 0, whiteSpace: "nowrap" });
+    const now = shrink(node, SHEET_TITLE_SIZE, 17);
+    if (!isOver()) return;
+    // 제목이 아주 길면 글자를 더 줄이지 않고 제목을 두 줄로 놓는다.
+    if (!noteNode || node.scrollWidth > node.parentElement.clientWidth * 0.65) {
+      Object.assign(node.style, { fontSize: "15px", lineHeight: 1.25, whiteSpace: "normal" });
+      if (noteNode) Object.assign(noteNode.style, { fontSize: "13px", flexShrink: noteNode.offsetWidth > node.parentElement.clientWidth * 0.5 ? 1 : 0, whiteSpace: "normal" });
+      return;
+    }
+    shrink(noteNode, SHEET_NOTE_SIZE, 10);
+    // DAY를 아주 많이 골라 자리를 많이 차지하면 DAY만 여러 줄로 놓는다.
+    if (isOver() && noteNode.offsetWidth > node.parentElement.clientWidth * 0.4) {
+      Object.assign(node.style, { flexShrink: 0, maxWidth: "65%" });
+      Object.assign(noteNode.style, { flexShrink: 1, whiteSpace: "normal" });
+    }
+    shrink(node, now, 9);
+  });
+
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: "11px", minWidth: 0 }}>
+      <div ref={titleRef} style={{ fontSize: `${SHEET_TITLE_SIZE}px`, fontWeight: 900, lineHeight: "27.6px", whiteSpace: "nowrap", overflow: "hidden", minWidth: 0 }}>{title}</div>
+      {note && <div ref={noteRef} data-sheet-note="" style={{ fontSize: `${SHEET_NOTE_SIZE}px`, fontWeight: 800, lineHeight: 1.15, color: "#bfdbfe" }}>{note}</div>}
+    </div>
+  );
+}
+
+function SheetFrame({ kind, title, note, metaText, boxes, fit, top, columns, children }) {
   const list = React.Children.toArray(children);
   const half = Math.ceil(list.length / columns);
   const isSpread = fit?.fill;
@@ -4152,7 +4200,7 @@ function SheetFrame({ kind, title, metaText, boxes, fit, top, columns, children 
     <div data-sheet-page={kind} style={{ "--f": `${fit?.size || 12}px`, "--p": `${fit?.pad || 0}px`, width: SHEET_WIDTH, height: SHEET_HEIGHT, boxSizing: "border-box", padding: "20px 26px", background: "#ffffff", color: "#0f172a", fontFamily: SHEET_FONT, letterSpacing: "normal", lineHeight: 1.3, textAlign: "left", display: "flex", flexDirection: "column", wordBreak: "keep-all", overflowWrap: "anywhere", contain: "layout size" }}>
       <div style={{ background: "#1e3a8a", color: "#ffffff", borderRadius: "10px", padding: "10px 14px", marginBottom: "9px", display: "flex", alignItems: "center", gap: "8px", flex: "none" }}>
         <div style={{ flex: 1, minWidth: 0 }}>
-          <div style={{ fontSize: "23px", fontWeight: 900, lineHeight: 1.2 }}>{title}</div>
+          {kind === "test" ? <SheetTitle title={title} note={note} /> : <div style={{ fontSize: "23px", fontWeight: 900, lineHeight: 1.2 }}>{title}</div>}
           {metaText && <div style={{ fontSize: "11px", fontWeight: 700, color: "#dbeafe", marginTop: "2px" }}>{metaText}</div>}
         </div>
         {boxes}
@@ -4259,7 +4307,7 @@ function SheetBankBox({ bank, words }) {
   );
 }
 
-function SheetTestPage({ page, pageCount, metaText, words, settings, fit, picked, onPick, tools }) {
+function SheetTestPage({ page, pageCount, dayText, metaText, words, settings, fit, picked, onPick, tools }) {
   // 보기 칸은 보기 선택형 문제 바로 위에 놓는다.
   const before = page.rows.filter((row) => row.item.type === "choice");
   const after = page.rows.filter((row) => row.item.type !== "choice");
@@ -4272,7 +4320,7 @@ function SheetTestPage({ page, pageCount, metaText, words, settings, fit, picked
     </>
   );
   return (
-    <SheetFrame kind="test" title={settings.title} metaText={[...metaText, `${page.no} / ${pageCount}쪽`].join(" · ")} boxes={boxes} fit={fit} columns={1} top={before.length ? null : page.bank.length > 0 && <SheetBankBox bank={page.bank} words={words} />}>
+    <SheetFrame kind="test" title={settings.title} note={[dayText, settings.showPage && pageCount > 1 && `${page.no} / ${pageCount}쪽`].filter(Boolean).join(" · ")} metaText={metaText.join(" · ")} boxes={boxes} fit={fit} columns={1} top={before.length ? null : page.bank.length > 0 && <SheetBankBox bank={page.bank} words={words} />}>
       {[...before.map(question), before.length ? box : null, ...after.map(question)].filter(Boolean)}
     </SheetFrame>
   );
@@ -4312,7 +4360,7 @@ function SheetAnswer({ row, words, settings, grow }) {
 
 function SheetAnswerPage({ rows, pageNo, pageCount, metaText, words, settings, fit }) {
   return (
-    <SheetFrame kind="answer" title={settings.answerTitle} metaText={[...metaText, `${pageNo} / ${pageCount}쪽`].join(" · ")} fit={fit} columns={rows.length > 12 ? 2 : 1}>
+    <SheetFrame kind="answer" title={settings.answerTitle} metaText={[...metaText, settings.showPage && pageCount > 1 && `${pageNo} / ${pageCount}쪽`].filter(Boolean).join(" · ")} fit={fit} columns={rows.length > 12 ? 2 : 1}>
       {rows.map((row) => <SheetAnswer key={row.no} row={row} words={words} settings={settings} />)}
     </SheetFrame>
   );
@@ -4565,35 +4613,35 @@ function SheetSchoolPicker({ schools, selected, onChange, onClose }) {
 }
 
 // 왼쪽: 조건
-function SheetLeft({ book, info, cond, setCond, pool, rangeWords, pickMode, setPickMode, split, setSplit, counts, setCounts, plan, setPlan, planPage, setPlanPage, extraOpen, setExtraOpen, chosenCount, total, pageCount, onMake, onFile, notify }) {
+function SheetLeft({ book, info, cond, setCond, pool, rangeWords, pickMode, setPickMode, split, setSplit, counts, setCounts, plan, setPlan, extraOpen, setExtraOpen, chosenCount, total, pageCount, onMake, onFile, notify }) {
   const fileRef = useRef(null);
+  const planRef = useRef(null);
   const [schoolOpen, setSchoolOpen] = useState(false);
   const change = (patch) => setCond((prev) => ({ ...prev, ...patch }));
   const toggle = (key, value) => setCond((prev) => ({ ...prev, [key]: prev[key].includes(value) ? prev[key].filter((item) => item !== value) : [...prev[key], value] }));
   const allDays = info.days.length > 0 && info.days.every((day) => cond.days.includes(day));
-  const shown = split === "manual" ? plan[planPage] || SHEET_EMPTY_COUNTS : counts;
-  const pageTotal = getSheetTotal(shown);
   const summary = getSheetSummary(cond, info);
   const examOff = !book.hasExam || !cond.examOnly;
 
-  const changeCount = (id, value) => {
-    if (split === "auto") {
-      setCounts((prev) => ({ ...prev, [id]: value }));
-      return;
-    }
-    const room = SHEET_PAGE_MAX - (pageTotal - shown[id]);
+  const changePageCount = (id, value, pageIndex) => {
+    const page = plan[pageIndex];
+    const room = SHEET_PAGE_MAX - (getSheetTotal(page) - page[id]);
     if (value > room) notify(`한 쪽에는 ${SHEET_PAGE_MAX}문제까지 넣을 수 있습니다`);
-    setPlan((prev) => prev.map((page, index) => (index === planPage ? { ...page, [id]: Math.min(value, room) } : page)));
+    setPlan((prev) => prev.map((item, index) => (index === pageIndex ? { ...item, [id]: Math.min(value, room) } : item)));
+  };
+  // 적어 둔 쪽은 그대로 두고, 늘어난 쪽은 0으로 비워 둔다.
+  const changePlanSize = (size) => {
+    setPlan((prev) => Array.from({ length: Math.min(size, SHEET_PLAN_MAX) }, (_, index) => prev[index] || SHEET_EMPTY_COUNTS));
+    if (size > plan.length) window.setTimeout(() => planRef.current?.scrollTo({ top: planRef.current.scrollHeight }), 0);
   };
   const resetExtra = () => change({ stars: [], examOnly: false, yearFrom: 0, yearTo: 0, schools: [], minCount: 1 });
   const resetCounts = () => {
     setCounts(SHEET_EMPTY_COUNTS);
     setPlan([SHEET_EMPTY_COUNTS]);
-    setPlanPage(0);
   };
   const totalText = pickMode === "pick"
     ? chosenCount === total ? (total ? `고른 ${chosenCount}개 모두 배정 · A4 ${pageCount}쪽` : "단어를 고르고 문제 수를 적어 주세요") : `고른 단어 ${chosenCount}개 · 문제 수 ${total}개`
-    : split === "manual" ? `이 쪽 ${pageTotal} / ${SHEET_PAGE_MAX}문제 · 총 ${total}문제` : total ? `총 ${total}문제 · A4 ${pageCount}쪽` : "문제 수를 적어 주세요";
+    : total ? `총 ${total}문제 · A4 ${pageCount}쪽` : "문제 수를 적어 주세요";
   const isMismatch = pickMode === "pick" && chosenCount !== total;
 
   return (
@@ -4635,35 +4683,39 @@ function SheetLeft({ book, info, cond, setCond, pool, rangeWords, pickMode, setP
           <span className="mr-1">쪽 나누기</span>
           {[["auto", "자동"], ["manual", "직접"]].map(([id, label]) => <button key={id} type="button" aria-pressed={split === id} onClick={() => setSplit(id)} className={sheetButton(split === id, "flex-1")}>{label}</button>)}
         </div>
-        {split === "manual" && (
-          <div className="-mr-1 mb-[3px] flex gap-[5px] overflow-x-auto pb-1 pr-1 pt-1 [scrollbar-width:thin]">
-            {plan.map((page, index) => (
-              <span key={index} className="relative shrink-0">
-                <button type="button" aria-pressed={planPage === index} onClick={() => setPlanPage(index)} className={sheetButton(false, cx("!px-[10px]", planPage === index && "!border-blue-600 !bg-blue-50 !text-blue-700"))}>{index + 1}쪽 · {getSheetTotal(page)}</button>
-                {plan.length > 1 && planPage === index && (
-                  <button type="button" aria-label={`${index + 1}쪽 지우기`} onClick={() => {
-                    setPlan((prev) => prev.filter((_, position) => position !== index));
-                    setPlanPage(Math.max(0, index - 1));
-                  }} className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-slate-700 text-white"><X className="h-3 w-3" /></button>
-                )}
-              </span>
+        {split === "manual" ? (
+          <>
+            <div className="mb-[6px] flex items-center gap-[5px] text-[13px] font-bold">
+              <span className="mr-[22px] shrink-0">쪽 수</span>
+              {(plan.length <= 4 ? [1, 2, 3, 4] : [1, 2, 3, plan.length]).map((count) => <button key={count} type="button" aria-label={`${count}쪽으로`} aria-pressed={plan.length === count} onClick={() => changePlanSize(count)} className={sheetButton(plan.length === count, "flex-1 !px-0 !py-[3px]")}>{count}</button>)}
+              <button type="button" aria-label="쪽 추가" disabled={plan.length >= SHEET_PLAN_MAX} onClick={() => changePlanSize(plan.length + 1)} className={sheetButton(false, "flex-1 !px-0 !py-[3px] !text-blue-700 disabled:opacity-40")}>+</button>
+            </div>
+            <div className="overflow-hidden rounded-lg border border-slate-200">
+              <div className="grid grid-cols-[34px_1fr_1fr_1fr_52px] bg-slate-100 py-[3px] text-center text-[11.5px] font-black text-slate-600"><span /><span>4지선다</span><span>보기 선택</span><span>문맥 교체</span><span>합계</span></div>
+              <div ref={planRef} className="max-h-[128px] overflow-y-auto">
+                {plan.map((page, index) => {
+                  const sum = getSheetTotal(page);
+                  return (
+                    <div key={index} className="grid h-8 grid-cols-[34px_1fr_1fr_1fr_52px] items-center border-t border-slate-200 text-center text-[13px] font-bold">
+                      <span className="font-black">{index + 1}쪽</span>
+                      {SHEET_TYPES.map(({ id, label }) => <span key={id} className="px-[5px]"><SheetNumber label={`${index + 1}쪽 ${label} 문제 수`} value={page[id]} max={99} onChange={(value) => changePageCount(id, value, index)} onEnter={onMake} className={cx("w-full !py-[2px]", page[id] > 0 ? "!border-blue-600 !text-blue-700" : "!text-slate-400")} /></span>)}
+                      <span className={cx("whitespace-nowrap text-[12px]", sum === SHEET_PAGE_MAX ? "font-black text-blue-700" : "text-slate-500")}>{sum} / {SHEET_PAGE_MAX}</span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </>
+        ) : (
+          <div className="grid gap-[5px]">
+            {SHEET_TYPES.map(({ id, label }) => (
+              <div key={id} className="flex items-center justify-between text-[13px] font-bold">
+                <span className={counts[id] ? "text-blue-700" : ""}>{label}</span>
+                <SheetNumber label={`${label} 문제 수`} value={counts[id]} max={SHEET_TYPE_MAX} onChange={(value) => setCounts((prev) => ({ ...prev, [id]: value }))} onEnter={onMake} className={cx("w-[58px]", counts[id] > 0 && "!border-blue-600")} />
+              </div>
             ))}
-            {plan.length < SHEET_PLAN_MAX && (
-              <button type="button" onClick={() => {
-                setPlan((prev) => [...prev, SHEET_EMPTY_COUNTS]);
-                setPlanPage(plan.length);
-              }} className={sheetButton(false, "shrink-0 !px-[10px] !text-blue-700")}>+ 쪽 추가</button>
-            )}
           </div>
         )}
-        <div className="grid gap-[5px]">
-          {SHEET_TYPES.map(({ id, label }) => (
-            <div key={id} className="flex items-center justify-between text-[13px] font-bold">
-              <span className={shown[id] ? "text-blue-700" : ""}>{label}</span>
-              <SheetNumber key={`${split}-${planPage}-${id}`} label={`${label} 문제 수`} value={shown[id]} max={split === "manual" ? 99 : SHEET_TYPE_MAX} onChange={(value) => changeCount(id, value)} onEnter={onMake} className={cx("w-[58px]", shown[id] > 0 && "!border-blue-600")} />
-            </div>
-          ))}
-        </div>
         <p className={cx("mt-[7px] rounded-lg border py-[5px] text-center text-[13px] font-bold", isMismatch ? "border-amber-300 bg-amber-50 text-amber-800" : "border-blue-200 bg-blue-50 text-blue-700")}>{totalText}</p>
       </SheetCard>
 
@@ -4844,7 +4896,7 @@ function SheetRight({ settings, setSettings, layout, total, answerPageCount }) {
           {[["off", "끄기"], ["word", "단어만"], ["meaning", "단어 + 뜻"]].map(([id, label]) => <button key={id} type="button" aria-pressed={settings.wrongMode === id} onClick={() => change({ wrongMode: id })} className={sheetButton(settings.wrongMode === id)}>{label}</button>)}
         </div>
       </SheetCard>
-      <SheetCard title="시험지 표시">{toggles([["showName", "이름 칸"], ["showScore", "점수 칸"], ["showStar", "중요도 ★"], ["showExam", "기출 정보"], ["showDate", "날짜"], ["showDay", "DAY"], ["showCount", "문제 수"]])}
+      <SheetCard title="시험지 표시">{toggles([["showName", "이름 칸"], ["showScore", "점수 칸"], ["showStar", "중요도 ★"], ["showExam", "기출 정보"], ["showDate", "날짜"], ["showDay", "DAY"], ["showPage", "쪽수"], ["showCount", "문제 수"]])}
         <div className="flex items-center justify-between pt-[2px] text-[13px] font-bold">
           <span>보기 배치</span>
           <span className="flex gap-1">
@@ -4898,7 +4950,6 @@ function ExampleTestPanel({ onSwitchMode }) {
   const [split, setSplit] = useState(saved.split || "auto");
   const [counts, setCounts] = useState(saved.counts || SHEET_EMPTY_COUNTS);
   const [plan, setPlan] = useState(saved.plan || [SHEET_EMPTY_COUNTS]);
-  const [planPage, setPlanPage] = useState(0);
   const [extraOpen, setExtraOpen] = useState(Boolean(saved.extraOpen));
   const [chosen, setChosen] = useState(saved.chosen || []);
   const [exam, setExam] = useState(saved.exam || null);
@@ -4947,7 +4998,6 @@ function ExampleTestPanel({ onSwitchMode }) {
     setSplit("auto");
     setCounts(SHEET_EMPTY_COUNTS);
     setPlan([SHEET_EMPTY_COUNTS]);
-    setPlanPage(0);
     setExtraOpen(false);
     setChosen([]);
     setExam(null);
@@ -5039,7 +5089,9 @@ function ExampleTestPanel({ onSwitchMode }) {
   }, [exam]);
   const answerPages = useMemo(() => splitSheetAnswers(testPages.flatMap((page) => page.rows), testPages, settings.answerPages), [testPages, settings.answerPages]);
   const made = testPages.reduce((sum, page) => sum + page.rows.length, 0);
-  const metaText = exam ? [settings.showDate && getTodayKoreanString(), settings.showDay && exam.dayLabel, settings.showCount && `${made}문항`].filter(Boolean) : [];
+  const dayText = exam && settings.showDay ? exam.dayLabel : "";
+  const dateText = settings.showDate && getTodayKoreanString();
+  const countText = settings.showCount && `${made}문항`;
 
   // A4에 맞추기: 문제나 설정이 바뀔 때마다 다시 잰다.
   const measure = () => {
@@ -5106,8 +5158,8 @@ function ExampleTestPanel({ onSwitchMode }) {
       {canChangeExample && <button type="button" style={toolClass} onClick={() => handleChange("example")}>다른 예문으로</button>}
     </div>
   );
-  const renderTest = (page, extra) => <SheetTestPage key={page.no} page={page} pageCount={testPages.length} metaText={metaText} words={words} settings={settings} fit={layout.test?.pages[page.no - 1]} {...extra} />;
-  const renderAnswer = (rows, index) => <SheetAnswerPage key={index} rows={rows} pageNo={index + 1} pageCount={answerPages.length} metaText={metaText} words={words} settings={settings} fit={layout.answer?.pages[index]} />;
+  const renderTest = (page, extra) => <SheetTestPage key={page.no} page={page} pageCount={testPages.length} dayText={dayText} metaText={[dateText, countText].filter(Boolean)} words={words} settings={settings} fit={layout.test?.pages[page.no - 1]} {...extra} />;
+  const renderAnswer = (rows, index) => <SheetAnswerPage key={index} rows={rows} pageNo={index + 1} pageCount={answerPages.length} metaText={[dateText, dayText, countText].filter(Boolean)} words={words} settings={settings} fit={layout.answer?.pages[index]} />;
   const barButton = "rounded-[9px] border px-[15px] py-[7px] text-[13px] font-bold whitespace-nowrap";
   const headButton = "rounded-lg border border-white/50 px-[14px] py-[5px] text-[12.5px] font-bold text-white hover:bg-white/15";
   const isStale = exam && exam.key !== condKey;
@@ -5116,7 +5168,7 @@ function ExampleTestPanel({ onSwitchMode }) {
     <div className="flex h-screen min-h-[640px] min-w-[1180px] flex-col bg-[#eef2f7] text-slate-900" style={{ letterSpacing: "-0.02em" }}>
       <header className="flex h-[46px] shrink-0 items-center gap-2 bg-gradient-to-r from-blue-900 via-blue-600 to-sky-500 px-[18px] text-white">
         <h1 className="text-[17px] font-black">예문 테스트지 생성 프로그램</h1>
-        <span className="rounded-[5px] bg-white/20 px-[7px] py-[1px] text-[11px] font-bold">v2.1</span>
+        <span className="rounded-[5px] bg-white/20 px-[7px] py-[1px] text-[11px] font-bold">v2.2</span>
         <span className="flex-1" />
         {book && <button type="button" onClick={() => setConfirmOpen(true)} className={headButton}>새로 시작</button>}
         <button type="button" onClick={onSwitchMode} className={headButton}>이전 방식</button>
@@ -5127,7 +5179,7 @@ function ExampleTestPanel({ onSwitchMode }) {
           <SheetLeft book={book} info={info} cond={cond} setCond={setCond} pool={pool} rangeWords={rangeWords} pickMode={pickMode} setPickMode={(mode) => {
             setPickMode(mode);
             setShowList(mode === "pick");
-          }} split={split} setSplit={setSplit} counts={counts} setCounts={setCounts} plan={plan} setPlan={setPlan} planPage={Math.min(planPage, plan.length - 1)} setPlanPage={setPlanPage} extraOpen={extraOpen} setExtraOpen={setExtraOpen} chosenCount={chosen.length} total={total} pageCount={pagePlan.length} onMake={handleMake} onFile={handleFile} notify={notify} />
+          }} split={split} setSplit={setSplit} counts={counts} setCounts={setCounts} plan={plan} setPlan={setPlan} extraOpen={extraOpen} setExtraOpen={setExtraOpen} chosenCount={chosen.length} total={total} pageCount={pagePlan.length} onMake={handleMake} onFile={handleFile} notify={notify} />
 
           {isList ? <SheetWordList words={words} pool={filtered} chosen={chosen} setChosen={setChosen} hasExam={book.hasExam} hasStar={book.hasStar} onBack={exam ? () => setShowList(false) : null} /> : (
             <main className="flex min-w-0 flex-1 flex-col px-[14px] py-[10px]">
